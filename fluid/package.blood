@@ -1,0 +1,8 @@
+/// `fluid`: ink in a fluid, compiled to WebAssembly. No access to the outside world.
+Package {
+    name: "fluid"
+    toolchain: "0.0.20"
+    entry: "fluid.root"
+    caps: []
+    ffi: Ffi { symbols: ["fluid_*"] }
+}

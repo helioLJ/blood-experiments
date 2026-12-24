@@ -1,0 +1,283 @@
+/// The ready-made modes: each one sets up walls, settings and sources, and has its own behavior.
+namespace fluid
+
+pub const FREE: u32 = 0
+pub const BONFIRE: u32 = 1
+pub const WATER: u32 = 2
+pub const WAKE: u32 = 3
+pub const KALEIDOSCOPE: u32 = 4
+pub const GALAXY: u32 = 5
+pub const BLOOD: u32 = 6
+
+fn plant(mut f: [f32], s: u64, kind: f32, x: f32, y: f32, ang: f32, r: f32, g: f32, b: f32, force: f32) {
+    let base = s * PER_SOURCE
+    if base + PER_SOURCE > f.len() { return }
+    f[base] = kind
+    f[base + 1] = x
+    f[base + 2] = y
+    f[base + 3] = ang
+    f[base + 4] = r
+    f[base + 5] = g
+    f[base + 6] = b
+    f[base + 7] = force
+}
+
+/// Builds scene `scene` on a freshly started grid. Returns how many sources it planted.
+@export("fluid_scene")
+pub fn fluid_scene(mut c: [f32], mut f: [f32], scene: u32) -> u32 {
+    if !ready(c) { return 0 }
+    let g = grid(c)
+    start(mut c, g.w, g.h)
+    for v in mut f { v = 0.0 }
+    let (w, h) = (g.w.to_f32(), g.h.to_f32())
+    c[H_SCENE] = scene.to_f32()
+    let n: u64 = 0
+    if scene == FREE {
+        c[H_PERSIST] = 0.996
+        c[H_VORT] = 0.085
+    } else if scene == BONFIRE {
+        c[H_PERSIST] = 0.977
+        c[H_VORT] = 0.36
+        // A ring of stones, two crossed logs and the fire between them.
+        let base = h * 0.8
+        capsule(mut c, w * 0.5 - h * 0.23, base + h * 0.015, w * 0.5 + h * 0.2, base + h * 0.075, h * 0.022, true)
+        capsule(mut c, w * 0.5 + h * 0.23, base + h * 0.01, w * 0.5 - h * 0.2, base + h * 0.08, h * 0.022, true)
+        for k in 0..7u64 {
+            let d = k.to_f32() - 3.0
+            plant(mut f, k, SOURCE_FLAME, w * 0.5 + d * h * 0.052, base - h * 0.02 + std.f32.abs(d) * h * 0.007, 0.0, 0.0, 0.0, 0.0, 1.25 - std.f32.abs(d) * 0.12)
+        }
+        n = 7
+    } else if scene == WATER {
+        c[H_PERSIST] = 0.9985
+        c[H_VORT] = 0.18
+        c[H_GRAV] = 0.022
+    } else if scene == WAKE {
+        c[H_PERSIST] = 0.9992
+        c[H_VORT] = 0.14
+        c[H_WIND] = 2.4
+        let (cx, cy) = (w * 0.2, h * 0.5)
+        capsule(mut c, cx, cy + 0.6, cx, cy + 0.6, h * 0.085, true)
+    } else if scene == KALEIDOSCOPE {
+        c[H_PERSIST] = 0.9975
+        c[H_VORT] = 0.12
+    } else if scene == GALAXY {
+        c[H_PERSIST] = 0.965
+        c[H_VORT] = 0.14
+    }
+    rebuild_walls(mut c)
+    if scene == FREE { sow(mut c) }
+    // The wind must already be blowing across the whole box, otherwise the first gust is a jolt.
+    let wind = c[H_WIND]
+    if wind != 0.0 {
+        let (u, fu) = (field(g, F_U), field(g, F_FU))
+        for i in 0..g.n { c[u + i] = wind * c[fu + i] }
+    }
+    n.to_u32()
+}
+
+/// The opening of the free scene: colored blots in a circle, already spinning, so the screen is born alive.
+fn sow(mut c: [f32]) {
+    let g = grid(c)
+    let (w, h) = (g.w.to_f32(), g.h.to_f32())
+    let colors: [f32; 15] = [1.0, 0.16, 0.42, 1.0, 0.54, 0.12, 0.22, 0.88, 0.48, 0.1, 0.78, 1.0, 0.48, 0.3, 1.0]
+    for k in 0..5u64 {
+        let ang = k.to_f32() * std.f32.TAU / 5.0 + 0.6
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let (x, y) = (w * 0.5 + ca * h * 0.5, h * 0.5 + sa * h * 0.26)
+        for n in 0..5u64 {
+            let t = n.to_f32() * 0.13
+            let (s2, c2) = std.f32.sin_cos(ang + t)
+            let (px, py) = (w * 0.5 + c2 * h * (0.5 - t * 0.12), h * 0.5 + s2 * h * (0.26 - t * 0.08))
+            spray(mut c, px, py, -s2 * 5.0, c2 * 5.0, h * 0.05, colors[k * 3], colors[k * 3 + 1], colors[k * 3 + 2], 1.0)
+        }
+        explosion(mut c, x + sa * h * 0.08, y - ca * h * 0.08, 0.35, colors[k * 3], colors[k * 3 + 1], colors[k * 3 + 2])
+    }
+}
+
+/// A round stamp of ink, bypassing the mirror.
+fn spray(mut c: [f32], x: f32, y: f32, vx: f32, vy: f32, radius: f32, r: f32, g: f32, b: f32, q: f32) {
+    let gr = grid(c)
+    if x < 1.0 || y < 1.0 || x > gr.w.to_f32() - 2.0 || y > gr.h.to_f32() - 2.0 { return }
+    apply(mut c, INK, x - vx, y - vy, x, y, radius, r * q, g * q, b * q)
+}
+
+/// What happens by itself in each scene. `idle` = 1 when nobody is touching anything.
+/// (r, g, b) and (r2, g2, b2) are the two current colors, chosen by the JavaScript palette.
+@export("fluid_animate")
+pub fn fluid_animate(mut c: [f32], scene: u32, idle: u32, t: f32, r: f32, g: f32, b: f32, r2: f32, g2: f32, b2: f32) {
+    if !ready(c) { return }
+    let gr = grid(c)
+    let (w, h) = (gr.w.to_f32(), gr.h.to_f32())
+    let (cx, cy) = (w * 0.5, h * 0.5)
+    let frame = c[H_FRAME].to_u64()
+    let e = h / 256.0
+    if scene == WAKE {
+        wake(mut c, gr, r, g, b, r2, g2, b2)
+    } else if scene == WATER && idle == 1 {
+        // A drop falls every now and then and becomes a vortex ring.
+        if frame % 38 == 2 {
+            let n = frame / 38
+            let x = w * (0.18 + 0.64 * chance(n * 5 + 1))
+            let y = h * (0.1 + 0.28 * chance(n * 5 + 2))
+            let (a, q, z) = if n % 2 == 0 { (r, g, b) } else { (r2, g2, b2) }
+            spray(mut c, x, y, 0.0, 6.0 * e, 15.0 * e, a, q, z, 2.8)
+            spray(mut c, x - 9.0 * e, y + 4.0 * e, -1.5 * e, -2.0 * e, 7.0 * e, a, q, z, 2.0)
+            spray(mut c, x + 9.0 * e, y + 4.0 * e, 1.5 * e, -2.0 * e, 7.0 * e, a, q, z, 2.0)
+        }
+    } else if scene == GALAXY {
+        galaxy(mut c, gr, t, r, g, b, r2, g2, b2)
+    } else if scene == FREE && idle == 1 {
+        // The two painters that dance when nobody is playing.
+        for k in 0..2u64 {
+            let a = t * 0.9 + k.to_f32() * std.f32.PI
+            let reach = h * 0.31
+            let wide = std.f32.min(w * 0.3, h * 0.5)
+            let x = cx + std.f32.cos(a) * wide
+            let y = cy + std.f32.sin(a * 1.31) * reach
+            let vx = -std.f32.sin(a) * 3.4 * e
+            let vy = std.f32.cos(a * 1.31) * 3.4 * e
+            let (cr, cg, cb) = if k == 0 { (r, g, b) } else { (r2, g2, b2) }
+            spray(mut c, x, y, vx, vy, 15.0 * e, cr, cg, cb, 1.0)
+        }
+    } else if scene == KALEIDOSCOPE {
+        // The flower stays alive while you draw: your stroke joins it.
+        flower(mut c, gr, t, r, g, b, r2, g2, b2)
+    }
+}
+
+/// The kaleidoscope's own motion: four thin brushes draw curves inside the wedge
+/// the mirrors repeat (0 to 30 degrees), and two gentle whirls make the strokes bloom.
+fn flower(mut c: [f32], gr: Grid, t: f32, r: f32, g: f32, b: f32, r2: f32, g2: f32, b2: f32) {
+    let (w, h) = (gr.w.to_f32(), gr.h.to_f32())
+    let (cx, cy) = (w * 0.5, h * 0.5)
+    let e = h / 256.0
+    for k in 0..4u64 {
+        let f = k.to_f32()
+        // Position in polar coordinates; the previous one gives the stroke's direction.
+        let (d1, a1) = in_the_flower(h, t, f)
+        let (d0, a0) = in_the_flower(h, t - 0.016, f)
+        let (s1, c1) = std.f32.sin_cos(a1)
+        let (s0, c0) = std.f32.sin_cos(a0)
+        let (x, y) = (cx + c1 * d1, cy + s1 * d1)
+        let (vx, vy) = (limit(x - cx - c0 * d0, -4.0, 4.0), limit(y - cy - s0 * d0, -4.0, 4.0))
+        let (cr, cg, cb) = if k == 0 { (r, g, b) } else if k == 1 { (r2, g2, b2) } else if k == 2 { (b, r, g) } else { (g2, b2, r2) }
+        spray(mut c, x, y, vx, vy, (3.0 + f * 0.8) * e, cr, cg, cb, 1.15)
+    }
+    for k in 0..3u64 {
+        let f = k.to_f32()
+        let (sa, ca) = std.f32.sin_cos(0.26 + 0.2 * std.f32.sin(t * 0.4 + f * 2.0))
+        let dist = h * (0.2 + 0.27 * f)
+        let sense: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+        whirl(mut c, gr, cx + ca * dist, cy + sa * dist, h * 0.11, sense * 0.16)
+    }
+}
+
+/// Where brush `k` is at instant `t`: (distance from the center, angle inside the wedge).
+fn in_the_flower(h: f32, t: f32, k: f32) -> (f32, f32) {
+    let dist = h * (0.47 + 0.42 * std.f32.sin(t * (0.31 + 0.07 * k) + k * 1.9) * std.f32.cos(t * 0.13 + k))
+    (dist, 0.262 + 0.255 * std.f32.sin(t * (1.1 + 0.33 * k) + k * 2.3))
+}
+
+/// A soft spin in place, without ink.
+fn whirl(mut c: [f32], gr: Grid, x: f32, y: f32, radius: f32, force: f32) {
+    let (u, v) = (field(gr, F_U), field(gr, F_V))
+    let x0 = std.f32.max(x - radius, 1.0).to_u64()
+    let y0 = std.f32.max(y - radius, 1.0).to_u64()
+    let x1 = std.num.min<u64>((x + radius).to_u64(), gr.w - 2)
+    let y1 = std.num.min<u64>((y + radius).to_u64(), gr.h - 2)
+    for j in y0..y1 {
+        for k in x0..x1 {
+            let (dx, dy) = (k.to_f32() - x, j.to_f32() - y)
+            let q = 1.0 - (dx * dx + dy * dy) / (radius * radius)
+            if q <= 0.0 { continue }
+            let i = j * gr.w + k
+            c[u + i] += -dy / radius * force * q
+            c[v + i] += dx / radius * force * q
+        }
+    }
+}
+
+/// Ribbons of ink come in with the wind; the cylinder unravels them into alternating whirls.
+fn wake(mut c: [f32], gr: Grid, r: f32, g: f32, b: f32, r2: f32, g2: f32, b2: f32) {
+    let d = ink(gr)
+    let v = field(gr, F_V)
+    let wind = c[H_WIND]
+    let band = gr.h.to_f32() / 15.0
+    for y in 1..gr.h - 1 {
+        let phase = y.to_f32() / band
+        let inside = phase - std.f32.floor(phase)
+        if inside > 0.42 { continue }
+        let pair = std.f32.floor(phase).to_u64() % 2 == 0
+        let (a, q, z) = if pair { (r, g, b) } else { (r2, g2, b2) }
+        for x in 1..4u64 {
+            let at = d + (y * gr.w + x) * 4
+            c[at] = a * 1.5
+            c[at + 1] = q * 1.5
+            c[at + 2] = z * 1.5
+        }
+    }
+    // A tiny alternating puff behind the cylinder breaks the tie, so the wake starts right away.
+    let x = (gr.w.to_f32() * 0.2 + gr.h.to_f32() * 0.13).to_u64()
+    let y = gr.h / 2
+    let push = std.f32.sin(c[H_FRAME] * 0.045) * wind * 0.07
+    for j in y - 4..y + 5 { c[v + j * gr.w + x] += push }
+}
+
+/// A spinning disc: the center turns faster, and two spiral arms are seeded in a
+/// pattern that rotates slowly. The current tears them into filaments.
+fn galaxy(mut c: [f32], gr: Grid, t: f32, r: f32, g: f32, b: f32, r2: f32, g2: f32, b2: f32) {
+    let (w, h) = (gr.w.to_f32(), gr.h.to_f32())
+    let (cx, cy) = (w * 0.5, h * 0.5)
+    let (u, v) = (field(gr, F_U), field(gr, F_V))
+    let source = field(gr, F_SOURCE)
+    let d = ink(gr)
+    let radius = h * 0.5
+    for y in 1..gr.h - 1 {
+        for x in 1..gr.w - 1 {
+            let i = y * gr.w + x
+            let (dx, dy) = (x.to_f32() - cx, y.to_f32() - cy)
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            if dist > radius * 1.5 { continue }
+            let z = dist / radius
+            let vel = 2.4 * h / 256.0 * std.f32.min(dist / (h * 0.09), 1.0) / (1.0 + 1.4 * z * z)
+            let target_u = -(dy / (dist + 0.001)) * vel
+            let target_v = dx / (dist + 0.001) * vel
+            c[u + i] += (target_u - c[u + i]) * 0.05
+            c[v + i] += (target_v - c[v + i]) * 0.05
+            // The hand becomes a heavy body: gas falls toward it and orbits it.
+            if c[H_ATTRACT_F] > 0.0 {
+                let (mx, my) = (c[H_ATTRACT_X] - x.to_f32(), c[H_ATTRACT_Y] - y.to_f32())
+                let far = std.f32.sqrt(mx * mx + my * my) + 0.001
+                let near = 1.0 - far / (h * 0.34)
+                if near > 0.0 {
+                    let k = near * near * c[H_ATTRACT_F]
+                    c[u + i] += (mx / far * 0.5 - my / far * 0.75) * k
+                    c[v + i] += (my / far * 0.5 + mx / far * 0.75) * k
+                    if far < h * 0.06 { c[source + i] -= 0.05 }
+                }
+            }
+            if z > 1.05 { continue }
+            let a = d + i * 4
+            // Arms: a logarithmic spiral, crumbled by noise to look like dust and stars.
+            let phase = std.f32.atan2(dy, dx) * 2.0 - std.f32.ln(dist / h + 0.03) * 6.5 - t * 0.7
+            let arm = 0.5 + 0.5 * std.f32.cos(phase)
+            // Dark bands of dust follow each arm on the inside.
+            let band = 0.5 + 0.5 * std.f32.cos(phase + 1.1)
+            let dust = 1.0 - 0.75 * band * band * band * band * band * band
+            let strong = arm * arm * arm * arm * (1.0 - z * z * 0.85) * dust
+            if strong > 0.02 {
+                let blend = std.f32.min(z * 1.25, 1.0)
+                let q = strong * 0.075
+                c[a] += (r + (r2 - r) * blend) * q
+                c[a + 1] += (g + (g2 - g) * blend) * q
+                c[a + 2] += (b + (b2 - b) * blend) * q
+            }
+            // The hot bulge in the middle.
+            let bulge = std.f32.exp(-(dist * dist) / (h * h * 0.0022))
+            c[a] += bulge * 0.035
+            c[a + 1] += bulge * 0.026
+            c[a + 2] += bulge * 0.018
+        }
+    }
+}
+

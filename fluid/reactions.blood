@@ -1,0 +1,60 @@
+/// Toy chemistry between the materials:
+///
+///   fire + ice or water  ->  steam (and the fire goes out)
+///   fire + oil           ->  more fire: the flame runs along the flammable ink
+///   fire                 ->  smoke, which rises
+///
+/// Water and ice are heavy and fall; smoke and steam rise. Each cell solves its own share.
+namespace fluid
+
+pub fn react(mut c: [f32], g: Grid) {
+    let w = g.w
+    let v = field(g, F_V)
+    let source = field(g, F_SOURCE)
+    let d = ink(g)
+    let m = matter(g)
+    let leftover: f32 = 0.0
+    for y in 2..g.h - 2 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let a = m + i * 4
+            let heat_at = d + i * 4 + 3
+            let heat = c[heat_at]
+            let (ice, water, oil, smoke) = (c[a], c[a + 1], c[a + 2], c[a + 3])
+            if heat > 0.04 && ice + water > 0.02 {
+                let erase = std.f32.min(heat * 1.4, ice + water)
+                let of_ice = std.f32.min(erase, ice)
+                ice -= of_ice
+                water -= erase - of_ice
+                heat = std.f32.max(heat - erase * 0.8, 0.0)
+                smoke = std.f32.min(smoke + erase * 1.6, 2.5)
+                c[source + i] += erase * 0.05
+            }
+            if oil > 0.03 {
+                // The flame passes from one cell to its neighbor.
+                let around = std.f32.max(std.f32.max(c[heat_at - 8], c[heat_at + 8]), std.f32.max(c[heat_at - w * 8], c[heat_at + w * 8]))
+                if heat > 0.22 || around > 0.22 {
+                    let burn = std.f32.min(oil, 0.055)
+                    oil -= burn
+                    heat = std.f32.min(heat + burn * 14.0, 2.6)
+                    smoke = std.f32.min(smoke + burn * 0.6, 2.5)
+                    c[source + i] += burn * 0.25
+                }
+            }
+            if heat > 0.25 { smoke = std.f32.min(smoke + heat * 0.012, 2.5) }
+            ice *= 0.988
+            water *= 0.996
+            oil *= 0.9992
+            smoke *= 0.982
+            c[heat_at] = heat
+            c[a] = ice
+            c[a + 1] = water
+            c[a + 2] = oil
+            c[a + 3] = smoke
+            c[v + i] += std.f32.min(water, 1.5) * 0.045 + std.f32.min(ice, 1.5) * 0.02 - std.f32.min(smoke, 1.5) * 0.018
+            leftover = std.f32.max(leftover, std.f32.max(ice + water, oil + smoke))
+        }
+    }
+    // Nothing left to react: the next frames skip this work.
+    if leftover < 0.02 { c[H_MATTER] = 0.0 }
+}

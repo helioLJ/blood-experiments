@@ -1,0 +1,403 @@
+/// Assembly of a car: bodywork nodes, struts, collision triangles, wheels and pieces.
+///
+/// Node order (local to the car): bodywork (station × column × level), roof, 4 wheels,
+/// and then the pieces. The page uses the same order to tie the visual mesh.
+namespace crash
+
+/// Local index of a bodywork node. `c`: 0 left (negative z), 1 middle, 2 right.
+/// `l`: 0 floor, 1 waist.
+pub fn hull_node(i: u64, c: u64, l: u64) -> u64 { i * 6 + c * 2 + l }
+
+/// Local index of a roof node at station `j` (between r0 and r1).
+pub fn roof_node(m: Mold, j: u64, c: u64) -> u64 { m.n * 6 + (j - m.r0) * 3 + c }
+
+pub fn body_nodes(m: Mold) -> u64 { m.n * 6 + (m.r1 - m.r0 + 1) * 3 }
+
+fn new_node(mut m: [f32], mut k: [u32], car: u64, kind: u32, piece_i: u32, lx: f32, ly: f32, lz: f32, mass: f32, radius: f32) -> u64 {
+    let n = k[N_NODES].to_u64()
+    if n >= MAX_NODES { return n - 1 }
+    let p = M_NODES + n * NODE_F
+    for i in 0..NODE_F { m[p + i] = 0.0 }
+    m[p + 6] = 1.0 / mass
+    m[p + 7] = radius
+    m[p + 9] = lx; m[p + 10] = ly; m[p + 11] = lz
+    m[p + 12] = mass
+    let q = K_NODES + n * NODE_K
+    k[q] = car.to_u32(); k[q + 1] = kind; k[q + 2] = piece_i; k[q + 3] = 0
+    k[N_NODES] += 1
+    n
+}
+
+/// Links two nodes. Stiffness and damping are limited by the mass of the lighter node,
+/// so the fixed 0.5 ms step never becomes unstable.
+fn strut(mut m: [f32], mut k: [u32], a: u64, b: u64, stiffness: f32, damping: f32, drain: f32, rupture: f32, signs: u32, piece_i: u32) {
+    let n = k[N_STRUTS].to_u64()
+    if n >= MAX_STRUTS || a == b { return }
+    let pa = M_NODES + a * NODE_F
+    let pb = M_NODES + b * NODE_F
+    let dx = m[pb + 9] - m[pa + 9]
+    let dy = m[pb + 10] - m[pa + 10]
+    let dz = m[pb + 11] - m[pa + 11]
+    let l = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if l < 0.01 { return }
+    let lightweight = std.f32.min(m[pa + 12], m[pb + 12])
+    let p = M_STRUTS + n * STRUT_F
+    m[p] = l
+    m[p + 1] = l
+    m[p + 2] = std.f32.min(stiffness, lightweight * 45000.0)
+    m[p + 3] = std.f32.min(damping, lightweight * 120.0)
+    m[p + 4] = drain
+    m[p + 5] = rupture
+    let q = K_STRUTS + n * STRUT_K
+    k[q] = a.to_u32(); k[q + 1] = b.to_u32(); k[q + 2] = signs; k[q + 3] = piece_i
+    k[N_STRUTS] += 1
+}
+
+fn already_connected(k: [u32], since: u64, a: u64, b: u64) -> bool {
+    let end = k[N_STRUTS].to_u64()
+    for i in since..end {
+        let q = K_STRUTS + i * STRUT_K
+        let (x, y) = (k[q].to_u64(), k[q + 1].to_u64())
+        if (x == a && y == b) || (x == b && y == a) { return true }
+    }
+    false
+}
+
+/// Bodywork strut. The zone (front, cab, rear) defines how much it takes before denting.
+fn strut_hull(mut m: [f32], mut k: [u32], mo: Mold, since: u64, a: u64, b: u64, roof: bool) {
+    if already_connected(k, since, a, b) { return }
+    let middle = (m[M_NODES + a * NODE_F + 9] + m[M_NODES + b * NODE_F + 9]) * 0.5
+    let weight = std.f32.min(mo.mass / 1450.0, 2.6)
+    let stiffness: f32 = 420000.0
+    let drain: f32 = 0.022
+    if middle > mo.front { stiffness = 340000.0; drain = 0.017 }
+    else if middle < mo.rear { stiffness = 350000.0; drain = 0.021 }
+    else { stiffness = 620000.0; drain = 0.064 }
+    // From the side the bodywork is softer than from the ends: doors cave in on a T-bone.
+    if std.f32.abs(m[M_NODES + b * NODE_F + 11] - m[M_NODES + a * NODE_F + 11]) > 0.5 { drain *= 0.7 }
+    if roof { stiffness *= 0.7; drain = std.f32.min(drain, 0.055) }
+    // The truck's box is thin sheet: it dents and twists well before the cab.
+    if roof && mo.mass > 3000.0 && middle < 0.9 { stiffness *= 0.5; drain = 0.03 }
+    strut(mut m, mut k, a, b, stiffness * weight, 900.0 * weight, drain, 1.6, PLASTIC, 0)
+}
+
+/// Links the 8 corners of a cell to each other: a box that resists twisting and shearing.
+fn cell(mut m: [f32], mut k: [u32], mo: Mold, since: u64, c: [u64; 8], roof: bool) {
+    for i in 0..8u64 {
+        for j in i + 1..8u64 { strut_hull(mut m, mut k, mo, since, c[i], c[j], roof) }
+    }
+}
+
+/// Shell triangle, oriented so its normal points `outside`.
+fn face(m: [f32], mut k: [u32], car: u64, a: u64, b: u64, c: u64, fx: f32, fy: f32, fz: f32) {
+    let n = k[N_TRIS].to_u64()
+    if n >= MAX_TRIS { return }
+    let pa = M_NODES + a * NODE_F
+    let pb = M_NODES + b * NODE_F
+    let pc = M_NODES + c * NODE_F
+    let (ux, uy, uz) = (m[pb + 9] - m[pa + 9], m[pb + 10] - m[pa + 10], m[pb + 11] - m[pa + 11])
+    let (vx, vy, vz) = (m[pc + 9] - m[pa + 9], m[pc + 10] - m[pa + 10], m[pc + 11] - m[pa + 11])
+    let dot = (uy * vz - uz * vy) * fx + (uz * vx - ux * vz) * fy + (ux * vy - uy * vx) * fz
+    let q = K_TRIS + n * TRI_K
+    k[q] = a.to_u32()
+    k[q + 1] = if dot >= 0.0 { b.to_u32() } else { c.to_u32() }
+    k[q + 2] = if dot >= 0.0 { c.to_u32() } else { b.to_u32() }
+    k[q + 3] = car.to_u32()
+    k[N_TRIS] += 1
+}
+
+fn quad(m: [f32], mut k: [u32], car: u64, a: u64, b: u64, c: u64, d: u64, fx: f32, fy: f32, fz: f32) {
+    face(m, mut k, car, a, b, c, fx, fy, fz)
+    face(m, mut k, car, a, c, d, fx, fy, fz)
+}
+
+fn at(base: u64, i: u64, c: u64, l: u64) -> u64 { base + hull_node(i, c, l) }
+
+fn bodywork(mut m: [f32], mut k: [u32], mo: Mold, car: u64, base: u64, mass: f32) {
+    // Relative weight of each node: engine in front, heavy floor, light roof.
+    let sum: f32 = 0.0
+    for stride_len in 0..2u64 {
+        for i in 0..mo.n {
+            for c in 0..3u64 {
+                for l in 0..2u64 {
+                    let zone: f32 = if mo.x[i] > mo.front { 1.35 } else if mo.x[i] < mo.rear { 0.85 } else { 1.0 }
+                    let weight = zone * (if l == 0 { 1.3 } else { 0.9 })
+                    if stride_len == 0 { sum += weight } else {
+                        let z = (c.to_f32() - 1.0) * mo.width[i]
+                        let y = if l == 0 { mo.floor_top[i] } else { mo.waist[i] }
+                        new_node(mut m, mut k, car, 0, 0, mo.x[i], y, z, mass * weight / sum, 0.05)
+                    }
+                }
+            }
+        }
+        for j in mo.r0..mo.r1 + 1 {
+            for c in 0..3u64 {
+                if stride_len == 0 { sum += 0.55 } else {
+                    new_node(mut m, mut k, car, 0, 0, mo.tx[j], mo.ty[j], (c.to_f32() - 1.0) * mo.tw[j], mass * 0.55 / sum, 0.05)
+                }
+            }
+        }
+    }
+
+    let since = k[N_STRUTS].to_u64()
+    for i in 0..mo.n - 1 {
+        for c in 0..2u64 {
+            let cell_id: [u64; 8] = [at(base, i, c, 0), at(base, i + 1, c, 0), at(base, i, c + 1, 0), at(base, i + 1, c + 1, 0),
+                at(base, i, c, 1), at(base, i + 1, c, 1), at(base, i, c + 1, 1), at(base, i + 1, c + 1, 1)]
+            cell(mut m, mut k, mo, since, cell_id, false)
+        }
+    }
+    for j in mo.r0..mo.r1 {
+        for c in 0..2u64 {
+            let cell_id: [u64; 8] = [at(base, j, c, 1), at(base, j + 1, c, 1), at(base, j, c + 1, 1), at(base, j + 1, c + 1, 1),
+                base + roof_node(mo, j, c), base + roof_node(mo, j + 1, c), base + roof_node(mo, j, c + 1), base + roof_node(mo, j + 1, c + 1)]
+            cell(mut m, mut k, mo, since, cell_id, true)
+        }
+    }
+    // Frame rails: link every other station and give bending resistance.
+    for i in 0..mo.n - 2 {
+        for c in 0..3u64 {
+            for l in 0..2u64 { strut_hull(mut m, mut k, mo, since, at(base, i, c, l), at(base, i + 2, c, l), false) }
+        }
+    }
+    for i in 0..mo.n {
+        for l in 0..2u64 { strut_hull(mut m, mut k, mo, since, at(base, i, 0, l), at(base, i, 2, l), false) }
+    }
+
+    // Collision shell.
+    let u = mo.n - 1
+    for i in 0..mo.n - 1 {
+        for c in 0..2u64 {
+            quad(m, mut k, car, at(base, i, c, 0), at(base, i + 1, c, 0), at(base, i + 1, c + 1, 0), at(base, i, c + 1, 0), 0.0, -1.0, 0.0)
+            if i < mo.r0 || i >= mo.r1 {
+                quad(m, mut k, car, at(base, i, c, 1), at(base, i + 1, c, 1), at(base, i + 1, c + 1, 1), at(base, i, c + 1, 1), 0.0, 1.0, 0.0)
+            }
+        }
+        quad(m, mut k, car, at(base, i, 0, 0), at(base, i + 1, 0, 0), at(base, i + 1, 0, 1), at(base, i, 0, 1), 0.0, 0.0, -1.0)
+        quad(m, mut k, car, at(base, i, 2, 0), at(base, i + 1, 2, 0), at(base, i + 1, 2, 1), at(base, i, 2, 1), 0.0, 0.0, 1.0)
+    }
+    for c in 0..2u64 {
+        quad(m, mut k, car, at(base, u, c, 0), at(base, u, c + 1, 0), at(base, u, c + 1, 1), at(base, u, c, 1), 1.0, 0.0, 0.0)
+        quad(m, mut k, car, at(base, 0, c, 0), at(base, 0, c + 1, 0), at(base, 0, c + 1, 1), at(base, 0, c, 1), -1.0, 0.0, 0.0)
+        for j in mo.r0..mo.r1 {
+            quad(m, mut k, car, base + roof_node(mo, j, c), base + roof_node(mo, j + 1, c), base + roof_node(mo, j + 1, c + 1), base + roof_node(mo, j, c + 1), 0.0, 1.0, 0.0)
+        }
+        let (a, b) = (mo.r0, mo.r1)
+        quad(m, mut k, car, at(base, b, c, 1), at(base, b, c + 1, 1), base + roof_node(mo, b, c + 1), base + roof_node(mo, b, c), 1.0, 0.4, 0.0)
+        quad(m, mut k, car, at(base, a, c, 1), at(base, a, c + 1, 1), base + roof_node(mo, a, c + 1), base + roof_node(mo, a, c), -1.0, 0.4, 0.0)
+    }
+    for j in mo.r0..mo.r1 {
+        quad(m, mut k, car, at(base, j, 0, 1), at(base, j + 1, 0, 1), base + roof_node(mo, j + 1, 0), base + roof_node(mo, j, 0), 0.0, 0.2, -1.0)
+        quad(m, mut k, car, at(base, j, 2, 1), at(base, j + 1, 2, 1), base + roof_node(mo, j + 1, 2), base + roof_node(mo, j, 2), 0.0, 0.2, 1.0)
+    }
+}
+
+/// Each wheel is a heavy node held to the bodywork by soft springs: the suspension.
+fn wheels(mut m: [f32], mut k: [u32], mo: Mold, car: u64, base: u64) {
+    let big = mo.mass / 1450.0
+    let mass = 28.0 * std.f32.min(big, 3.0)
+    for r in 0..4u64 {
+        let x = if r < 2 { mo.axis_f } else { mo.axis_t }
+        let side: u64 = if r % 2 == 0 { 0 } else { 2 }
+        let z = (side.to_f32() - 1.0) * mo.gauge
+        let node = new_node(mut m, mut k, car, 1, r.to_u32(), x, mo.radius, z, mass, mo.radius)
+        let i: u64 = 0
+        while i + 2 < mo.n && mo.x[i + 1] < x { i += 1 }
+        let anchors: [u64; 8] = [
+            hull_node(i, side, 0), hull_node(i + 1, side, 0), hull_node(i, side, 1), hull_node(i + 1, side, 1),
+            hull_node(i, 1, 0), hull_node(i + 1, 1, 0), hull_node(i, 1, 1), hull_node(i + 1, 1, 1)]
+        for a in 0..8u64 {
+            let rig = if a % 4 < 2 { 17000.0 } else { 24000.0 }
+            let boost = if big > 2.0 { 2.6 } else { 1.0 }
+            strut(mut m, mut k, base + anchors[a], node, rig * big * boost, 1500.0 * big, 0.0, 0.24, FIXATION | DAMPEN, 6 + r.to_u32())
+        }
+    }
+}
+
+/// Detachable pieces: their own very stiff grid of nodes, held by a few fragile struts.
+fn pieces(mut m: [f32], mut k: [u32], mo: Mold, car: u64, base: u64, kind: u32) {
+    let tin = body_nodes(mo)
+    for i in 0..PIECES {
+        let p = piece(kind, i)
+        if !p.exists { continue }
+        let beginning = k[N_NODES].to_u64()
+        let total = p.nx * p.nz * 2
+        let mass = p.mass / total.to_f32()
+        for ix in 0..p.nx {
+            let t = ix.to_f32() / (p.nx - 1).to_f32()
+            for iz in 0..p.nz {
+                let z = p.z0 + (p.z1 - p.z0) * iz.to_f32() / (p.nz - 1).to_f32()
+                for iy in 0..2u64 {
+                    let y = if iy == 0 { p.low0 + (p.low1 - p.low0) * t } else { p.high0 + (p.high1 - p.high0) * t }
+                    new_node(mut m, mut k, car, 2, i.to_u32(), p.x0 + (p.x1 - p.x0) * t, y, z, mass, 0.04)
+                }
+            }
+        }
+        // Internal structure: each node links to neighbors up to one cell away.
+        for a in 0..total {
+            let (ax, az) = (a / (p.nz * 2), (a / 2) % p.nz)
+            for b in a + 1..total {
+                let (bx, bz) = (b / (p.nz * 2), (b / 2) % p.nz)
+                let dx = if ax > bx { ax - bx } else { bx - ax }
+                let dz = if az > bz { az - bz } else { bz - az }
+                if dx <= 1 && dz <= 1 { strut(mut m, mut k, beginning + a, beginning + b, 60000.0, 260.0, 0.07, 1.4, PLASTIC, i.to_u32()) }
+                else if (dx == 0 || dz == 0) && a % 2 == b % 2 { strut(mut m, mut k, beginning + a, beginning + b, 30000.0, 200.0, 0.05, 1.4, PLASTIC, i.to_u32()) }
+            }
+        }
+        // Mounts: the three bodywork nodes closest to each node of the piece.
+        for a in 0..total {
+            let pa = M_NODES + (beginning + a) * NODE_F
+            let ix = a / (p.nz * 2)
+            let fold = (p.hinge == 1 && ix == 0) || (p.hinge == 2 && ix == p.nx - 1)
+            let used: [u64; 3] = [MAX_NODES, MAX_NODES, MAX_NODES]
+            for v in 0..3u64 {
+                let best: f32 = 1.0e9
+                let which: u64 = 0
+                for c in 0..tin {
+                    if c == used[0] || c == used[1] { continue }
+                    let pc = M_NODES + (base + c) * NODE_F
+                    let (dx, dy, dz) = (m[pc + 9] - m[pa + 9], m[pc + 10] - m[pa + 10], m[pc + 11] - m[pa + 11])
+                    let d = dx * dx + dy * dy + dz * dz
+                    if d < best && d > 0.0004 { best = d; which = c }
+                }
+                used[v] = which
+                let slack: f32 = if fold { 0.34 } else if i >= 4 { 0.1 } else { 0.12 }
+                strut(mut m, mut k, base + which, beginning + a, 26000.0, 220.0, 0.0, slack, FIXATION, i.to_u32())
+            }
+        }
+    }
+}
+
+/// Puts a car in the world at (x, z), facing `ang` (0 = x axis), at `vel` m/s.
+/// Returns the car's index, or 255 if it does not fit.
+@export("crash_car")
+pub fn crash_car(mut m: [f32], mut k: [u32], kind: u32, x: f32, z: f32, ang: f32, vel: f32) -> u32 {
+    create(mut m, mut k, kind, x, z, ang, vel)
+}
+
+fn create(mut m: [f32], mut k: [u32], kind: u32, x: f32, z: f32, ang: f32, vel: f32) -> u32 {
+    if m.len < M_END || k.len < K_END { return 255 }
+    let c = k[N_CARS].to_u64()
+    if c >= MAX_CARS || k[N_NODES].to_u64() + 140 > MAX_NODES || k[N_STRUTS].to_u64() + 900 > MAX_STRUTS || k[N_TRIS].to_u64() + 200 > MAX_TRIS { return 255 }
+    assemble(mut m, mut k, kind, x, z, ang, vel)
+}
+
+/// Builds the car in the next free positions of the tables.
+fn assemble(mut m: [f32], mut k: [u32], kind: u32, x: f32, z: f32, ang: f32, vel: f32) -> u32 {
+    let c = k[N_CARS].to_u64()
+    let mo = mold(kind)
+    let base = k[N_NODES].to_u64()
+    let v0 = k[N_STRUTS].to_u64()
+    let t0 = k[N_TRIS].to_u64()
+    let loose: f32 = 4.0 * 28.0 * std.f32.min(mo.mass / 1450.0, 3.0) + 110.0
+    bodywork(mut m, mut k, mo, c, base, mo.mass - loose)
+    wheels(mut m, mut k, mo, c, base)
+    pieces(mut m, mut k, mo, c, base, kind)
+
+    // Goes from the car's frame of reference to the world's.
+    let (s, co) = std.f32.sin_cos(ang)
+    let end = k[N_NODES].to_u64()
+    for n in base..end {
+        let p = M_NODES + n * NODE_F
+        let (lx, ly, lz) = (m[p + 9], m[p + 10], m[p + 11])
+        m[p] = x + lx * co - lz * s
+        m[p + 1] = ly
+        m[p + 2] = z + lx * s + lz * co
+        m[p + 3] = vel * co
+        m[p + 5] = vel * s
+    }
+
+    let f = M_CARS + c * CAR_F
+    for i in 0..CAR_F { m[f + i] = 0.0 }
+    m[f + 6] = vel            // speed the autopilot tries to keep
+    m[f + 13] = co; m[f + 14] = s
+    m[f + 15] = co; m[f + 16] = s
+    m[f + 17] = x; m[f + 18] = z
+    let q = K_CARS + c * CAR_K
+    for i in 0..CAR_K { k[q + i] = 0 }
+    k[q] = kind
+    k[q + 1] = base.to_u32()
+    k[q + 2] = (end - base).to_u32()
+    k[q + 3] = v0.to_u32()
+    k[q + 4] = k[N_STRUTS] - v0.to_u32()
+    k[q + 5] = t0.to_u32()
+    k[q + 6] = k[N_TRIS] - t0.to_u32()
+    k[q + 10] = body_nodes(mo).to_u32()
+    k[q + 13] = if vel != 0.0 { 1 } else { 0 }
+    k[N_CARS] += 1
+    refresh_car(mut m, k, c)
+    fresh_cargo(mut m, k, c, kind)
+    c.to_u32()
+}
+
+/// Rebuilds car `c` as new somewhere else, reusing the same nodes and struts.
+/// This is how Derby mode swaps a wreck for an arriving car.
+@export("crash_recycle")
+pub fn crash_recycle(mut m: [f32], mut k: [u32], c: u32, x: f32, z: f32, ang: f32, vel: f32) {
+    recycle(mut m, mut k, c, x, z, ang, vel)
+}
+
+fn recycle(mut m: [f32], mut k: [u32], c: u32, x: f32, z: f32, ang: f32, vel: f32) {
+    if m.len < M_END || k.len < K_END || c >= k[N_CARS] { return }
+    let q = K_CARS + c.to_u64() * CAR_K
+    let kind = k[q]
+    if kind == BOX { return }
+    let cars = k[N_CARS]
+    let nodes = k[N_NODES]
+    let struts = k[N_STRUTS]
+    let tris = k[N_TRIS]
+    k[N_CARS] = c
+    k[N_NODES] = k[q + 1]
+    k[N_STRUTS] = k[q + 3]
+    k[N_TRIS] = k[q + 5]
+    // The space is already its own: builds on top, without checking whether it fits.
+    let _ = assemble(mut m, mut k, kind, x, z, ang, vel)
+    k[N_CARS] = cars
+    k[N_NODES] = nodes
+    k[N_STRUTS] = struts
+    k[N_TRIS] = tris
+}
+
+/// Puts a 60 cm cargo crate in the world: 8 nodes, with every strut between them.
+pub fn box(mut m: [f32], mut k: [u32], x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) -> u32 {
+    let c = k[N_CARS].to_u64()
+    if c >= MAX_CARS || k[N_NODES].to_u64() + 8 > MAX_NODES || k[N_STRUTS].to_u64() + 28 > MAX_STRUTS || k[N_TRIS].to_u64() + 12 > MAX_TRIS { return 255 }
+    let base = k[N_NODES].to_u64()
+    let v0 = k[N_STRUTS].to_u64()
+    let t0 = k[N_TRIS].to_u64()
+    let half_width: f32 = 0.3
+    for i in 0..8u64 {
+        let lx = if i % 2 == 0 { -half_width } else { half_width }
+        let ly = if (i / 2) % 2 == 0 { 0.0 } else { half_width * 2.0 }
+        let lz = if i < 4 { -half_width } else { half_width }
+        let n = new_node(mut m, mut k, c, 0, 0, lx, ly, lz, 6.0, 0.05)
+        let p = M_NODES + n * NODE_F
+        m[p] = x + lx; m[p + 1] = y + ly; m[p + 2] = z + lz
+        m[p + 3] = vx; m[p + 4] = vy; m[p + 5] = vz
+    }
+    for a in 0..8u64 {
+        for b in a + 1..8u64 { strut(mut m, mut k, base + a, base + b, 90000.0, 300.0, 0.06, 1.2, PLASTIC, 0) }
+    }
+    quad(m, mut k, c, base, base + 1, base + 5, base + 4, 0.0, -1.0, 0.0)
+    quad(m, mut k, c, base + 2, base + 3, base + 7, base + 6, 0.0, 1.0, 0.0)
+    quad(m, mut k, c, base, base + 1, base + 3, base + 2, 0.0, 0.0, -1.0)
+    quad(m, mut k, c, base + 4, base + 5, base + 7, base + 6, 0.0, 0.0, 1.0)
+    quad(m, mut k, c, base, base + 4, base + 6, base + 2, -1.0, 0.0, 0.0)
+    quad(m, mut k, c, base + 1, base + 5, base + 7, base + 3, 1.0, 0.0, 0.0)
+    let f = M_CARS + c * CAR_F
+    for i in 0..CAR_F { m[f + i] = 0.0 }
+    let q = K_CARS + c * CAR_K
+    for i in 0..CAR_K { k[q + i] = 0 }
+    k[q] = BOX
+    k[q + 1] = base.to_u32()
+    k[q + 2] = 8
+    k[q + 3] = v0.to_u32()
+    k[q + 4] = k[N_STRUTS] - v0.to_u32()
+    k[q + 5] = t0.to_u32()
+    k[q + 6] = k[N_TRIS] - t0.to_u32()
+    k[q + 10] = 8
+    fresh_cargo(mut m, k, c, BOX)
+    k[N_CARS] += 1
+    refresh_car(mut m, k, c)
+    c.to_u32()
+}

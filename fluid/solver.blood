@@ -1,0 +1,628 @@
+/// The fluid step (Stam, "Stable Fluids", with improvements):
+///
+///  1. forces: viscosity, gravity, heat buoyancy and vorticity confinement;
+///  2. MacCormack advection: goes, comes back, and fixes the blur the round trip revealed;
+///  3. projection: a multigrid finds the pressure that keeps the fluid from piling up;
+///  4. the same advection carries the ink, four channels at a time with SIMD.
+namespace fluid
+
+@inline(always)
+fn read(c: [f32], i: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(c, i) }
+@inline(always)
+fn record(mut c: [f32], i: u64, v: simd<f32, 4>) { std.simd.f32x4.store_slice(v, mut c, i) }
+@inline(always)
+fn s4(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+@inline(always)
+fn more(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.add(a, b) }
+@inline(always)
+fn less(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.sub(a, b) }
+@inline(always)
+fn times(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.mul(a, b) }
+
+@inline(always)
+fn limit(x: f32, lo: f32, hi: f32) -> f32 {
+    // Plain comparisons (a NaN becomes `lo`): much cheaper than min/max with IEEE rules.
+    if x > lo { if x < hi { x } else { hi } } else { lo }
+}
+@inline(always)
+fn smallest(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn largest(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Where a fractional read lands: the index of the upper-left cell and the remainders.
+@derive(Copy)
+struct Point { i: u64, fx: f32, fy: f32 }
+
+@inline(always)
+fn where(g: Grid, x: f32, y: f32) -> Point {
+    let px = limit(x, 0.0, (g.w - 1).to_f32() - 0.001)
+    let py = limit(y, 0.0, (g.h - 1).to_f32() - 0.001)
+    let (ix, iy) = (px.to_u32(), py.to_u32())
+    Point { i: iy.to_u64() * g.w + ix.to_u64(), fx: px - ix.to_f32(), fy: py - iy.to_f32() }
+}
+
+/// Blends the four cells around it.
+@inline(always)
+fn sample(c: [f32], base: u64, g: Grid, x: f32, y: f32) -> f32 {
+    let p = where(g, x, y)
+    let i = base + p.i
+    let (a, b) = (c[i], c[i + 1])
+    let (d, e) = (c[i + g.w], c[i + g.w + 1])
+    let up = a + (b - a) * p.fx
+    up + (d + (e - d) * p.fx - up) * p.fy
+}
+
+/// Corrects `value` without letting it leave the range of the four cells the fluid came from.
+@inline(always)
+fn inside_band(c: [f32], base: u64, g: Grid, x: f32, y: f32, value: f32) -> f32 {
+    let i = base + where(g, x, y).i
+    let (a, b) = (c[i], c[i + 1])
+    let (d, e) = (c[i + g.w], c[i + g.w + 1])
+    limit(value, smallest(smallest(a, b), smallest(d, e)), largest(largest(a, b), largest(d, e)))
+}
+
+/// Walks from (x, y) to (ox, oy) in short steps and stops before entering a wall.
+/// `dx`, `dy` convert the field's position to the cell (faces sit half a cell back).
+fn until_wall(c: [f32], g: Grid, x: f32, y: f32, ox: f32, oy: f32, dx: f32, dy: f32) -> (f32, f32) {
+    let free = field(g, F_FREE)
+    let dist = std.f32.max(std.f32.abs(ox - x), std.f32.abs(oy - y))
+    let steps = (dist / 0.45).to_u64() + 1
+    let (bx, by) = (x, y)
+    for k in 1..=steps {
+        let t = k.to_f32() / steps.to_f32()
+        let (px, py) = (x + (ox - x) * t, y + (oy - y) * t)
+        let cx = limit(px + dx + 0.5, 0.0, (g.w - 1).to_f32()).to_u64()
+        let cy = limit(py + dy + 0.5, 0.0, (g.h - 1).to_f32()).to_u64()
+        if c[free + cy * g.w + cx] == 0.0 { break }
+        bx = px
+        by = py
+    }
+    (bx, by)
+}
+
+/// Velocity at the place where `u` lives (left face of cell i).
+@inline
+fn vel_u(c: [f32], g: Grid, i: u64) -> (f32, f32) {
+    let v = field(g, F_V) + i
+    (c[field(g, F_U) + i], (c[v] + c[v - 1] + c[v + g.w] + c[v + g.w - 1]) * 0.25)
+}
+
+/// Velocity at the place where `v` lives (top face of cell i).
+@inline
+fn vel_v(c: [f32], g: Grid, i: u64) -> (f32, f32) {
+    let u = field(g, F_U) + i
+    ((c[u] + c[u + 1] + c[u - g.w] + c[u - g.w + 1]) * 0.25, c[field(g, F_V) + i])
+}
+
+/// MacCormack for one velocity component (`axis` 0 = u, 1 = v).
+@inline(always)
+fn advect_axis(mut c: [f32], g: Grid, axis: u64) {
+    let near = field(g, F_NEAR)
+    let from = field(g, if axis == 0 { F_U } else { F_V })
+    let forth = field(g, if axis == 0 { F_U1 } else { F_V1 })
+    let end = field(g, if axis == 0 { F_U2 } else { F_V2 })
+    let (dx, dy): (f32, f32) = if axis == 0 { (-0.5, 0.0) } else { (0.0, -0.5) }
+    // Forth: copies from where the fluid came from.
+    for y in 1..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            let (fx, fy) = (x.to_f32(), y.to_f32())
+            let (a, b) = if axis == 0 { vel_u(c, g, i) } else { vel_v(c, g, i) }
+            let (ox, oy) = (fx - a, fy - b)
+            if c[near + i] != 0.0 {
+                let (px, py) = until_wall(c, g, fx, fy, ox, oy, dx, dy)
+                ox = px
+                oy = py
+            }
+            c[forth + i] = sample(c, from, g, ox, oy)
+        }
+    }
+    // Back: takes the result back in time; the difference from the original is the error.
+    for y in 1..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            let current = c[forth + i]
+            if c[near + i] != 0.0 {
+                c[end + i] = current
+            } else {
+                let (fx, fy) = (x.to_f32(), y.to_f32())
+                let (a, b) = if axis == 0 { vel_u(c, g, i) } else { vel_v(c, g, i) }
+                let back = sample(c, forth, g, fx + a, fy + b)
+                // Half a correction would be pure MacCormack; slightly less avoids sawtooth ripples.
+                let corrected = current + (c[from + i] - back) * 0.4
+                c[end + i] = inside_band(c, from, g, fx - a, fy - b, corrected)
+            }
+        }
+    }
+}
+
+fn advect_speed(mut c: [f32], g: Grid) {
+    advect_axis(mut c, g, 0)
+    advect_axis(mut c, g, 1)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let (u2, v2) = (field(g, F_U2), field(g, F_V2))
+    for y in 1..g.h - 1 {
+        let ini = y * g.w
+        for x in 1..g.w - 1 {
+            c[u + ini + x] = c[u2 + ini + x]
+            c[v + ini + x] = c[v2 + ini + x]
+        }
+    }
+}
+
+/// Reads the four ink channels at once.
+@inline(always)
+fn sample_ink(c: [f32], base: u64, g: Grid, x: f32, y: f32) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let p = where(g, x, y)
+    let (fx, fy) = (s4(p.fx), s4(p.fy))
+    let i = base + p.i * 4
+    let a = read(c, i)
+    let b = read(c, i + 4)
+    let d = read(c, i + g.w * 4)
+    let e = read(c, i + g.w * 4 + 4)
+    let up = more(a, times(less(b, a), fx))
+    let low = more(d, times(less(e, d), fx))
+    let lo = std.simd.f32x4.min(std.simd.f32x4.min(a, b), std.simd.f32x4.min(d, e))
+    let hi = std.simd.f32x4.max(std.simd.f32x4.max(a, b), std.simd.f32x4.max(d, e))
+    (more(up, times(less(low, up), fy)), lo, hi)
+}
+
+fn advect_ink(mut c: [f32], g: Grid) {
+    let near = field(g, F_NEAR)
+    let free = field(g, F_FREE)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let (d, d1, d2) = (ink(g), ink1(g), ink2(g))
+    for y in 1..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            let (fx, fy) = (x.to_f32(), y.to_f32())
+            let ox = fx - (c[u + i] + c[u + i + 1]) * 0.5
+            let oy = fy - (c[v + i] + c[v + i + g.w]) * 0.5
+            if c[near + i] != 0.0 {
+                let (px, py) = until_wall(c, g, fx, fy, ox, oy, 0.0, 0.0)
+                ox = px
+                oy = py
+            }
+            let (val, _, _) = sample_ink(c, d, g, ox, oy)
+            record(mut c, d1 + i * 4, val)
+        }
+    }
+    // Persistence, and the heat, which cools a bit faster.
+    let stay = c[H_PERSIST]
+    let loss = std.simd.f32x4.from_array([stay, stay, stay, 0.972])
+    let roof = s4(5.0)
+    let floor_top = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    let middle = s4(0.26)
+    for y in 1..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            let (fx, fy) = (x.to_f32(), y.to_f32())
+            let a = (c[u + i] + c[u + i + 1]) * 0.5
+            let b = (c[v + i] + c[v + i + g.w]) * 0.5
+            let forth = read(c, d1 + i * 4)
+            let val = if c[near + i] != 0.0 {
+                forth
+            } else {
+                let (_, lo, hi) = sample_ink(c, d, g, fx - a, fy - b)
+                let (back, _, _) = sample_ink(c, d1, g, fx + a, fy + b)
+                let color = more(forth, times(less(read(c, d + i * 4), back), middle))
+                std.simd.f32x4.min(std.simd.f32x4.max(color, lo), hi)
+            }
+            let end = std.simd.f32x4.min(std.simd.f32x4.max(times(val, loss), floor_top), roof)
+            record(mut c, d2 + i * 4, times(end, s4(c[free + i])))
+        }
+    }
+    for y in 1..g.h - 1 {
+        let ini = y * g.w * 4
+        for x in 1..g.w - 1 { record(mut c, d + ini + x * 4, read(c, d2 + ini + x * 4)) }
+    }
+}
+
+/// Rebuilds the masks after walls change.
+pub fn rebuild_walls(mut c: [f32]) {
+    let g = grid(c)
+    let (w, h) = (g.w, g.h)
+    let free = field(g, F_FREE)
+    let wind = c[H_WIND]
+    // With wind on, the right edge is an outlet (zero pressure).
+    let near = field(g, F_NEAR)
+    let (fu, fv) = (field(g, F_FU), field(g, F_FV))
+    for i in 0..g.n {
+        c[near + i] = 0.0
+        c[fu + i] = 0.0
+        c[fv + i] = 0.0
+    }
+    for y in 1..h - 1 {
+        for x in 1..w {
+            let i = y * w + x
+            let output = wind != 0.0 && x == w - 1
+            if c[free + i - 1] != 0.0 && (c[free + i] != 0.0 || output) { c[fu + i] = 1.0 }
+        }
+    }
+    for y in 2..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            if c[free + i - w] != 0.0 && c[free + i] != 0.0 { c[fv + i] = 1.0 }
+        }
+    }
+    // Only the drawn walls (not the border) need the careful path in transport.
+    // Spreads the mark along rows and then columns: cost proportional to the grid.
+    let radius = VMAX + 1.0
+    let tmp = field(g, F_U1)
+    for i in 0..g.n { c[tmp + i] = 0.0 }
+    for y in 1..h - 1 {
+        for sense in 0..2u64 {
+            let dist: f32 = 1000.0
+            for k in 1..w - 1 {
+                let x = if sense == 0 { k } else { w - 1 - k }
+                dist = if c[free + y * w + x] == 0.0 { 0.0 } else { dist + 1.0 }
+                if dist <= radius { c[tmp + y * w + x] = 1.0 }
+            }
+        }
+    }
+    for x in 1..w - 1 {
+        for sense in 0..2u64 {
+            let dist: f32 = 1000.0
+            for k in 1..h - 1 {
+                let y = if sense == 0 { k } else { h - 1 - k }
+                dist = if c[tmp + y * w + x] != 0.0 { 0.0 } else { dist + 1.0 }
+                if dist <= radius { c[near + y * w + x] = 1.0 }
+            }
+        }
+    }
+    // Multigrid pyramid: a coarse cell is fluid if any of its four children is.
+    let n0 = level(g, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            c[n0.q + i] = c[free + i]
+        }
+    }
+    for l in 0..LEVELS {
+        let a = level(g, l)
+        if l > 0 {
+            let f = level(g, l - 1)
+            for i in 0..a.w * a.h { c[a.q + i] = 0.0 }
+            for y in 1..a.h - 1 {
+                for x in 1..a.w - 1 {
+                    let j = (2 * y - 1) * f.w + 2 * x - 1
+                    let sum = c[f.q + j] + c[f.q + j + 1] + c[f.q + j + f.w] + c[f.q + j + f.w + 1]
+                    c[a.q + y * a.w + x] = if sum > 0.0 { 1.0 } else { 0.0 }
+                }
+            }
+        }
+        for i in 0..a.w * a.h {
+            c[a.k + i] = 0.0
+            c[a.b + i] = 0.0
+        }
+        for y in 1..a.h - 1 {
+            for x in 1..a.w - 1 {
+                let i = y * a.w + x
+                if c[a.q + i] == 0.0 { continue }
+                let output = if wind != 0.0 && x == a.w - 2 { 1.0 } else { 0.0 }
+                let neigh = c[a.q + i - 1] + c[a.q + i + 1] + c[a.q + i - a.w] + c[a.q + i + a.w] + output
+                if neigh > 0.0 { c[a.k + i] = 1.0 / neigh }
+            }
+        }
+    }
+    for l in 0..LEVELS {
+        let a = level(g, l)
+        for i in 0..a.w * a.h {
+            c[a.q + i] = 0.0
+            if c[a.k + i] == 0.0 { c[a.p + i] = 0.0 }
+        }
+    }
+    // Whatever ended up inside a wall vanishes.
+    let d = ink(g)
+    for i in 0..g.n {
+        if c[free + i] == 0.0 {
+            for k in 0..4u64 {
+                c[d + i * 4 + k] = 0.0
+                c[matter(g) + i * 4 + k] = 0.0
+            }
+        }
+    }
+    hold_rims(mut c, g)
+    c[H_VERSION] = c[H_VERSION] + 1.0
+}
+
+/// Damped Jacobi, four cells at a time. Symmetric: does not favor either side.
+fn smooth_out(mut c: [f32], a: Level, laps: u64) {
+    let omega = s4(0.8)
+    for back in 0..laps * 2 {
+        let (from, into) = if back % 2 == 0 { (a.p, a.q) } else { (a.q, a.p) }
+        for y in 1..a.h - 1 {
+            let ini = y * a.w
+            loop (x: u64 = 1) {
+                if x >= a.w - 1 { break }
+                // The last block steps back so it does not go past the edge.
+                let at = if x + 4 > a.w - 1 { a.w - 5 } else { x }
+                let i = ini + at
+                let sum = more(more(read(c, from + i - 1), read(c, from + i + 1)), more(read(c, from + i - a.w), read(c, from + i + a.w)))
+                let p = read(c, from + i)
+                let target = times(more(sum, read(c, a.b + i)), read(c, a.k + i))
+                record(mut c, into + i, more(p, times(less(target, p), omega)))
+                continue(x + 4)
+            }
+        }
+    }
+}
+
+/// Residual of the fine level summed into the coarse cells (becomes the right-hand side there).
+fn down(mut c: [f32], f: Level, a: Level) {
+    for i in 0..a.w * a.h {
+        c[a.b + i] = 0.0
+        c[a.p + i] = 0.0
+        c[a.q + i] = 0.0
+    }
+    for y in 1..f.h - 1 {
+        for x in 1..f.w - 1 {
+            let i = y * f.w + x
+            let k = c[f.k + i]
+            if k == 0.0 { continue }
+            let sum = (c[f.p + i - 1] + c[f.p + i + 1]) + (c[f.p + i - f.w] + c[f.p + i + f.w])
+            let r = c[f.b + i] + sum - c[f.p + i] / k
+            c[a.b + ((y + 1) / 2) * a.w + (x + 1) / 2] += r
+        }
+    }
+}
+
+fn rise(mut c: [f32], a: Level, f: Level) {
+    for y in 1..f.h - 1 {
+        for x in 1..f.w - 1 {
+            let i = y * f.w + x
+            if c[f.k + i] != 0.0 {
+                c[f.p + i] += c[a.p + ((y + 1) / 2) * a.w + (x + 1) / 2]
+            }
+        }
+    }
+}
+
+/// Projection: solves the pressure and subtracts its gradient from the velocity.
+pub fn project(mut c: [f32]) {
+    let g = grid(c)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let (fu, fv) = (field(g, F_FU), field(g, F_FV))
+    let source = field(g, F_SOURCE)
+    hold_rims(mut c, g)
+    let n0 = level(g, 0)
+    // In a closed box, what a repulsor creates must vanish somewhere: removes the average.
+    let average: f32 = 0.0
+    if c[H_WIND] == 0.0 {
+        let sum: f32 = 0.0
+        let open: f32 = 0.0
+        for i in 0..g.n {
+            sum += c[source + i]
+            open += if c[n0.k + i] != 0.0 { 1.0 } else { 0.0 }
+        }
+        if open > 0.0 { average = sum / open }
+    }
+    for y in 1..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            let div = (c[u + i + 1] - c[u + i]) + (c[v + i + g.w] - c[v + i])
+            c[n0.b + i] = if c[n0.k + i] != 0.0 { c[source + i] - average - div } else { 0.0 }
+        }
+    }
+    // The previous frame's pressure is the initial guess. One V-cycle spreads the coarse error.
+    let n1 = level(g, 1)
+    let n2 = level(g, 2)
+    let n3 = level(g, 3)
+    smooth_out(mut c, n0, 2)
+    down(mut c, n0, n1)
+    smooth_out(mut c, n1, 2)
+    down(mut c, n1, n2)
+    smooth_out(mut c, n2, 2)
+    down(mut c, n2, n3)
+    smooth_out(mut c, n3, 8)
+    rise(mut c, n3, n2)
+    smooth_out(mut c, n2, 2)
+    rise(mut c, n2, n1)
+    smooth_out(mut c, n1, 2)
+    rise(mut c, n1, n0)
+    smooth_out(mut c, n0, 3)
+    let p = n0.p
+    for y in 1..g.h - 1 {
+        for x in 1..g.w {
+            let i = y * g.w + x
+            c[u + i] -= (c[p + i] - c[p + i - 1]) * c[fu + i]
+        }
+    }
+    for y in 2..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            c[v + i] -= (c[p + i] - c[p + i - g.w]) * c[fv + i]
+        }
+    }
+    hold_rims(mut c, g)
+}
+
+/// Faces touching a wall have no velocity; the left wall blows if there is wind.
+fn hold_rims(mut c: [f32], g: Grid) {
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let (fu, fv) = (field(g, F_FU), field(g, F_FV))
+    let wind = c[H_WIND]
+    for i in 0..g.n {
+        if c[fu + i] == 0.0 { c[u + i] = 0.0 }
+        if c[fv + i] == 0.0 { c[v + i] = 0.0 }
+    }
+    if wind != 0.0 {
+        let free = field(g, F_FREE)
+        for y in 1..g.h - 1 { if c[free + y * g.w + 1] != 0.0 { c[u + y * g.w + 1] = wind } }
+    }
+}
+
+/// Viscosity, gravity, buoyancy and vorticity confinement.
+fn forces(mut c: [f32], g: Grid) {
+    let w = g.w
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let free = field(g, F_FREE)
+    let d = ink(g)
+    let visc = limit(c[H_VISC], 0.0, 1.0)
+    let grav = c[H_GRAV]
+    if visc > 0.0 {
+        let laps = 1 + (visc * 5.0).to_u64()
+        let k = 0.2 * std.f32.min(visc * 3.0, 1.0)
+        let t = field(g, F_U1)
+        for _ in 0..laps {
+            for base in [u, v] {
+                for i in 0..g.n { c[t + i] = c[base + i] }
+                for y in 1..g.h - 1 {
+                    for x in 1..w - 1 {
+                        let i = y * w + x
+                        let average = (c[t + i - 1] + c[t + i + 1] + c[t + i - w] + c[t + i + w]) * 0.25
+                        c[base + i] = c[t + i] + (average - c[t + i]) * k * 4.0
+                    }
+                }
+            }
+        }
+    }
+    // Heat rises, cold sinks, and ink weighs according to gravity.
+    for y in 2..g.h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            if c[free + i] == 0.0 { continue }
+            let a = d + i * 4
+            let b = a - w * 4
+            let heat = (c[a + 3] + c[b + 3]) * 0.5
+            let weight = (c[a] + c[a + 1] + c[a + 2] + c[b] + c[b + 1] + c[b + 2]) * 0.16
+            c[v + i] += grav * std.f32.min(weight, 1.5) - heat * 0.11
+        }
+    }
+    let eps = c[H_VORT]
+    if eps == 0.0 { return }
+    let rot = field(g, F_ROT)
+    for y in 1..g.h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let dv = (c[v + i + 1] + c[v + i + 1 + w]) - (c[v + i - 1] + c[v + i - 1 + w])
+            let du = (c[u + i + w] + c[u + i + w + 1]) - (c[u + i - w] + c[u + i - w + 1])
+            c[rot + i] = (dv - du) * 0.25
+        }
+    }
+    let (ax, ay) = (field(g, F_U2), field(g, F_V2))
+    for i in 0..g.n {
+        c[ax + i] = 0.0
+        c[ay + i] = 0.0
+    }
+    for y in 2..g.h - 2 {
+        for x in 2..w - 2 {
+            let i = y * w + x
+            let gx = std.f32.abs(c[rot + i + 1]) - std.f32.abs(c[rot + i - 1])
+            let gy = std.f32.abs(c[rot + i + w]) - std.f32.abs(c[rot + i - w])
+            let size = std.f32.sqrt(gx * gx + gy * gy) + 0.01
+            let r = c[rot + i]
+            c[ax + i] = gy / size * r * eps
+            c[ay + i] = -(gx / size) * r * eps
+        }
+    }
+    for y in 2..g.h - 2 {
+        for x in 2..w - 1 {
+            let i = y * w + x
+            c[u + i] += (c[ax + i] + c[ax + i - 1]) * 0.5
+            c[v + i] += (c[ay + i] + c[ay + i - w]) * 0.5
+        }
+    }
+}
+
+/// Keeps the velocity within the limit (and turns any NaN into zero).
+fn hold(mut c: [f32], g: Grid) {
+    for base in [field(g, F_U), field(g, F_V)] {
+        for i in 0..g.n {
+            let x = c[base + i]
+            c[base + i] = if x >= -VMAX && x <= VMAX { x } else if x > 0.0 { VMAX } else if x < 0.0 { -VMAX } else { 0.0 }
+        }
+    }
+}
+
+/// In mirrored mode, turbulence would amplify even the smallest rounding. Averaging the
+/// two sides every frame keeps the symmetry exact.
+fn mirror(mut c: [f32], g: Grid) {
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let d = ink(g)
+    for y in 1..g.h - 1 {
+        let ini = y * g.w
+        for x in 1..g.w / 2 {
+            let (a, b) = (ini + x, ini + g.w - 1 - x)
+            let m = (c[v + a] + c[v + b]) * 0.5
+            c[v + a] = m
+            c[v + b] = m
+            for k in 0..4u64 {
+                let q = (c[d + a * 4 + k] + c[d + b * 4 + k]) * 0.5
+                c[d + a * 4 + k] = q
+                c[d + b * 4 + k] = q
+            }
+        }
+        // The u faces mirror around the middle and change sign.
+        for x in 1..g.w / 2 + 1 {
+            let (a, b) = (ini + x, ini + g.w - x)
+            let m = (c[u + a] - c[u + b]) * 0.5
+            c[u + a] = m
+            c[u + b] = -m
+        }
+    }
+}
+
+/// The right edge of the wind tunnel is an outlet: what arrives there stays as it was one
+/// column before, otherwise the invisible wall sends back zigzag waves.
+fn output(mut c: [f32], g: Grid) {
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let d = ink(g)
+    for y in 1..g.h - 1 {
+        let end = y * g.w + g.w - 1
+        c[u + end] = c[u + end - 1]
+        c[v + end] = c[v + end - 1]
+        for k in 0..4u64 { c[d + end * 4 + k] = c[d + (end - 1) * 4 + k] }
+        for x in g.w - 10..g.w - 1 { c[v + y * g.w + x] *= 0.9 }
+    }
+}
+
+/// The materials move with the current (simple transport: they are mists, not filaments).
+fn advect_matter(mut c: [f32], g: Grid) {
+    let near = field(g, F_NEAR)
+    let free = field(g, F_FREE)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let (m, m1) = (matter(g), matter1(g))
+    for y in 1..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            let (fx, fy) = (x.to_f32(), y.to_f32())
+            let ox = fx - (c[u + i] + c[u + i + 1]) * 0.5
+            let oy = fy - (c[v + i] + c[v + i + g.w]) * 0.5
+            if c[near + i] != 0.0 {
+                let (px, py) = until_wall(c, g, fx, fy, ox, oy, 0.0, 0.0)
+                ox = px
+                oy = py
+            }
+            let (val, _, _) = sample_ink(c, m, g, ox, oy)
+            record(mut c, m1 + i * 4, times(val, s4(c[free + i])))
+        }
+    }
+    for y in 1..g.h - 1 {
+        let ini = y * g.w * 4
+        for x in 1..g.w - 1 { record(mut c, m + ini + x * 4, read(c, m1 + ini + x * 4)) }
+    }
+}
+
+/// One whole frame.
+@export("fluid_step")
+pub fn fluid_step(mut c: [f32]) {
+    if !ready(c) { return }
+    let g = grid(c)
+    c[H_FRAME] = c[H_FRAME] + 1.0
+    waves(mut c)
+    forces(mut c, g)
+    hold(mut c, g)
+    advect_speed(mut c, g)
+    hold(mut c, g)
+    project(mut c)
+    advect_ink(mut c, g)
+    if c[H_MATTER] != 0.0 {
+        advect_matter(mut c, g)
+        react(mut c, g)
+    }
+    if c[H_WIND] != 0.0 { output(mut c, g) }
+    if c[H_MIRROR] != 0.0 { mirror(mut c, g) }
+    let source = field(g, F_SOURCE)
+    for i in 0..g.n { c[source + i] = 0.0 }
+}

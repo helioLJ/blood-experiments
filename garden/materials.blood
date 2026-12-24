@@ -1,0 +1,343 @@
+/// THE RULES OF THE GARDEN. Start here.
+///
+/// The world is a grid. Each cell is made of ONE material and, on every step, it looks only at its
+/// neighbors and decides what to do. There is no "lake" or "wildfire" in the code: they emerge
+/// by themselves when thousands of cells follow the rules below.
+///
+/// To change the garden, edit the `match` in the `rule` function. To create a new material,
+/// add a name to the `enum`: the compiler points out every `match` that is missing it.
+namespace garden
+
+/// Added to the species of a seed dropped by the user. A multiple of the number of species.
+pub const OF_HAND: u8 = 96
+
+@derive(Copy, Eq)
+pub enum Material { Air, Stone, Soil, Compost, Water, Seed, Plant, Fire, Smoke, Ash, Ember }
+
+/// The number stored in the grid (the GPU drawing uses the same ones).
+@inline
+pub fn byte(m: Material) -> u8 {
+    match m {
+        .Air => 0, .Stone => 1, .Soil => 2, .Compost => 3, .Water => 4,
+        .Seed => 5, .Plant => 6, .Fire => 7, .Smoke => 8, .Ash => 9, .Ember => 10,
+    }
+}
+
+@inline
+pub fn material(b: u8) -> Material {
+    match b {
+        1 => .Stone, 2 => .Soil, 3 => .Compost, 4 => .Water, 5 => .Seed,
+        6 => .Plant, 7 => .Fire, 8 => .Smoke, 9 => .Ash, 10 => .Ember, _ => .Air,
+    }
+}
+
+/// One drop of water is worth 100 of moisture. Soaked soil drinks no more.
+pub const DROP: u8 = 100
+pub const SOAKED: u8 = 155
+/// Fire with this bit is clinging to a plant: it burns in place instead of falling.
+pub const IN_FUEL: u8 = 128
+
+/// THE MAIN MATCH: what each material does when its turn comes.
+/// `i` is the cell; `i + w` is the one below, `i - w` the one above, `i - 1` and `i + 1` the sides.
+fn rule(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64, i: u64, sun: bool) {
+    match material(g[i]) {
+        .Air => {}
+        .Stone => {}
+        .Plant => {}
+        .Soil => soil(mut g, mut s, w, i),
+        .Compost => soil(mut g, mut s, w, i),
+        .Water => water(mut g, mut s, w, h, i, sun),
+        .Seed => seed(mut g, mut p, mut s, w, h, i),
+        .Fire => fire(mut g, mut s, w, i),
+        .Smoke => smoke(mut g, mut s, w, i),
+        .Ash => ash(mut g, mut s, w, h, i),
+        .Ember => ember(mut g, mut s, w, i),
+    }
+}
+
+// ---- Pieces the rules use ----
+
+/// Swaps two cells (material and extra data) and marks who already moved this step.
+@inline
+fn swap(mut g: [u8], s: [u32], i: u64, j: u64) {
+    let n = g.len() / 4
+    let (m, a) = (g[i], g[n + i])
+    g[i] = g[j]
+    g[n + i] = g[n + j]
+    g[j] = m
+    g[n + j] = a
+    let turn_no = (s[TICK] % 255).to_u8() + 1
+    g[n * 2 + j] = turn_no
+    g[n * 2 + i] = turn_no
+    // Whatever moved is no longer settled: the moss is gone.
+    g[n * 3 + j] = 0
+    g[n * 3 + i] = 0
+}
+
+@inline
+fn put(mut g: [u8], i: u64, m: Material, extra: u8) {
+    g[i] = byte(m)
+    g[g.len() / 4 + i] = extra
+    g[g.len() / 4 * 3 + i] = 0
+}
+
+/// Things others can fall through.
+@inline
+pub fn empty(b: u8) -> bool {
+    match material(b) { .Air => true, .Smoke => true, _ => false }
+}
+
+/// Plants are a sieve: water and grains pass THROUGH THEM without moving them.
+/// Walks `step` by `step` and returns the first cell that is not a plant.
+/// (The stone frame guarantees the walk ends.)
+@inline
+fn beyond(g: [u8], i: u64, step: u64, back: bool) -> u64 {
+    let j = if back { i - step } else { i + step }
+    for _ in 0..24 {
+        if g[j] != byte(.Plant) { break }
+        j = if back { j - step } else { j + step }
+    }
+    j
+}
+
+/// Grains (soil, ash, seed): they fall and, if they cannot, slide diagonally.
+/// `slick` is the chance of sliding; wet soil sticks more and forms banks.
+fn falls_like_dust(mut g: [u8], mut s: [u32], w: u64, h: u64, i: u64, slick: u32, sink: bool) -> bool {
+    let low = beyond(g, i, w, false)
+    if empty(g[low]) {
+        // A loose grain in the air falls two cells per step.
+        let j = low
+        if j + w < w * h && empty(g[j + w]) && chance(mut s, 600) { j += w }
+        swap(mut g, s, i, j)
+        return true
+    }
+    if sink && g[low] == byte(.Water) && chance(mut s, 500) {
+        swap(mut g, s, i, low)
+        return true
+    }
+    if !chance(mut s, slick) { return false }
+    let side = beyond(g, i, if chance(mut s, 500) { w - 1 } else { w + 1 }, false)
+    if empty(g[side]) || (sink && g[side] == byte(.Water)) {
+        swap(mut g, s, i, side)
+        return true
+    }
+    false
+}
+
+// ---- The rules, one by one ----
+
+/// SOIL: piles up and stores water. Moisture moves slowly from one grain to the next.
+fn soil(mut g: [u8], mut s: [u32], w: u64, i: u64) {
+    let n = g.len() / 4
+    let wet = g[n + i] > 40
+    if falls_like_dust(mut g, mut s, w, n / w, i, if wet { 120 } else { 900 }, true) { return }
+    // Still soil in the light grows moss after a while.
+    if g[n * 3 + i] < 250 && empty(g[i - w]) && chance(mut s, 90) { g[n * 3 + i] += 3 }
+    // Picks a random neighbor: down is water's favorite way.
+    let r = roll(mut s, 8)
+    let j = if r < 4 { i + w } else if r < 5 { i - w } else if r < 6 { i - 1 } else { i + 1 }
+    match material(g[j]) {
+        .Soil | .Compost => {
+            let (mine, its) = (g[n + i], g[n + j])
+            if mine > its && mine - its > 6 {
+                let carry = (mine - its) / 2
+                g[n + i] = mine - carry
+                g[n + j] = its + carry
+            }
+        }
+        _ => {}
+    }
+}
+
+/// WATER: falls, flows sideways until level, soaks the soil and evaporates in the sun.
+fn water(mut g: [u8], mut s: [u32], w: u64, h: u64, i: u64, sun: bool) {
+    let n = w * h
+    let low = beyond(g, i, w, false)
+    if empty(g[low]) {
+        // A falling drop is fast: up to 3 cells per step.
+        let j = low
+        for _ in 0..2 {
+            if j + w >= n || !empty(g[j + w]) { break }
+            j += w
+        }
+        swap(mut g, s, i, j)
+        return
+    }
+    // Soaking: the drop vanishes and the soil keeps its moisture. Nothing is lost.
+    let r = roll(mut s, 4)
+    let neigh = if r == 0 { i - 1 } else if r == 1 { i + 1 } else { low }
+    match material(g[neigh]) {
+        .Soil | .Compost => {
+            if g[n + neigh] <= SOAKED && chance(mut s, 120) {
+                g[n + neigh] += DROP
+                put(mut g, i, .Air, 0)
+                return
+            }
+        }
+        _ => {}
+    }
+    // Diagonal, then several steps sideways, in the direction it was already going.
+    let dir = g[n + i] & 1
+    for tries in 0..2u64 {
+        let right = (dir == 1) == (tries == 0)
+        let d = beyond(g, i, if right { w + 1 } else { w - 1 }, false)
+        if empty(g[d]) { swap(mut g, s, i, d); return }
+        // Moves sideways; plants on the way do not hold the water back.
+        let (eye, destination) = (i, i)
+        for _ in 0..9 {
+            let next_one = if right { eye + 1 } else { eye - 1 }
+            if g[next_one] == byte(.Plant) { eye = next_one; continue }
+            if !empty(g[next_one]) { break }
+            eye = next_one
+            destination = next_one
+            if empty(g[beyond(g, next_one, w, false)]) { break }
+        }
+        if destination != i {
+            g[n + i] = if right { 1 } else { 0 }
+            swap(mut g, s, i, destination)
+            return
+        }
+    }
+    // The sun evaporates the surface. The more spare water in the world, the faster.
+    if sun && g[i - w] == byte(.Air) {
+        let leftover = s[WATER] > s[TARGET] + s[TARGET] / 4
+        if roll(mut s, 100000) < (if leftover { 120 } else { 2 }) { put(mut g, i, .Air, 0) }
+    }
+}
+
+/// SEED: falls, floats on water and only sprouts in MOIST soil. Dry, it eventually turns to dust.
+fn seed(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64, i: u64) {
+    let n = w * h
+    if falls_like_dust(mut g, mut s, w, h, i, 600, false) { return }
+    // In water: floats for a while, spreads with the ripples, sinks and rots.
+    let underneath = g[i + w] == byte(.Water)
+    if underneath || g[i - w] == byte(.Water) {
+        if roll(mut s, 260) == 0 { put(mut g, i, .Air, 0); return }
+        let r = roll(mut s, 100)
+        let j = if r < 25 { i - 1 } else if r < 50 { i + 1 } else if r < 54 && underneath { i + w } else { i }
+        if j != i && (g[j] == byte(.Water) || g[j] == byte(.Air)) { swap(mut g, s, i, j) }
+        return
+    }
+    // A seed passes through grass: it looks for the ground right below the leaves.
+    let low = i + w
+    for _ in 0..8 {
+        if g[low] != byte(.Plant) || low + w >= n { break }
+        low += w
+    }
+    match material(g[low]) {
+        .Soil | .Compost => {
+            if g[n + low] >= 25 {
+                if chance(mut s, 12) {
+                    let species = g[n + i].to_u64() % SPECIES_LIST
+                    // The wind spreads seeds far apart; planting by hand allows them closer together.
+                    let slack: f32 = if g[n + i] >= OF_HAND { 8.0 } else { 25.0 }
+                    let fertile = g[low] == byte(.Compost)
+                    let pe = low - w
+                    let before = g[pe]
+                    put(mut g, i, .Air, 0)
+                    put(mut g, pe, .Air, 0)
+                    if !sprout(mut g, mut p, mut s, w, pe, species, fertile, slack) && before == byte(.Plant) {
+                        put(mut g, pe, .Plant, 0)
+                    }
+                }
+            } else if roll(mut s, 4000) == 0 {
+                put(mut g, i, .Air, 0)
+            }
+        }
+        _ => {
+            if roll(mut s, 900) == 0 { put(mut g, i, .Air, 0) }
+        }
+    }
+}
+
+/// FIRE: ignites neighboring plants and seeds, dies in water and turns into ash or smoke.
+fn fire(mut g: [u8], mut s: [u32], w: u64, i: u64) {
+    let n = g.len() / 4
+    if i < w * 2 + 3 || i + w + 3 >= n { put(mut g, i, .Air, 0); return }
+    let extra = g[n + i]
+    let in_fuel = extra >= IN_FUEL
+    let life = extra % IN_FUEL
+    let neigh: [u64; 8] = [i - w - 1, i - w, i - w + 1, i - 1, i + 1, i + w - 1, i + w, i + w + 1]
+    for k in 0..8u64 {
+        let j = neigh[k]
+        match material(g[j]) {
+            .Water => {
+                put(mut g, j, .Smoke, 40)
+                put(mut g, i, .Smoke, 50)
+                s[ERASED] += 1
+                return
+            }
+            // Upward (k < 3) fire climbs much more easily.
+            .Plant => {
+                if chance(mut s, if k < 3 { 48 } else { 24 }) {
+                    put(mut g, j, .Fire, IN_FUEL + 60 + roll(mut s, 60).to_u8())
+                    s[BURNED] += 1
+                }
+            }
+            .Seed => {
+                if chance(mut s, 80) { put(mut g, j, .Fire, 20) }
+            }
+            // The heat dries the soil around it.
+            .Soil | .Compost => {
+                if g[n + j] > 0 { g[n + j] -= 1 }
+            }
+            _ => {}
+        }
+    }
+    // Heat jumps a small gap: that is how fire runs across the grass.
+    for j in [i - 3, i - 2, i + 2, i + 3, i - w * 2] {
+        if g[j] == byte(.Plant) && chance(mut s, 6) {
+            put(mut g, j, .Fire, IN_FUEL + 60 + roll(mut s, 60).to_u8())
+            s[BURNED] += 1
+        }
+    }
+    if g[i - w] == byte(.Air) && chance(mut s, 14) { put(mut g, i - w, .Smoke, 60 + roll(mut s, 60).to_u8()) }
+    if life <= 1 {
+        // A burned plant becomes glowing charcoal before turning to ash.
+        if in_fuel { put(mut g, i, .Ember, 190 + roll(mut s, 66).to_u8()) } else { put(mut g, i, .Smoke, 30) }
+        return
+    }
+    // Loose (painted) fire is a spark: it drops fast and, if it finds no fuel, vanishes in the air.
+    if !in_fuel && empty(g[i + w]) {
+        if life <= 4 { put(mut g, i, .Air, 0); return }
+        g[n + i] = extra - 4
+        swap(mut g, s, i, if empty(g[i + w * 2]) { i + w * 2 } else { i + w })
+        return
+    }
+    g[n + i] = extra - 1
+}
+
+/// EMBER: charcoal stays in place, cools slowly and crumbles into ash. Water kills it at once.
+fn ember(mut g: [u8], mut s: [u32], w: u64, i: u64) {
+    let n = g.len() / 4
+    let life = g[n + i]
+    let wetted = g[i - w] == byte(.Water) || g[i - 1] == byte(.Water) || g[i + 1] == byte(.Water)
+    if life <= 1 || wetted {
+        if chance(mut s, 220) { put(mut g, i, .Ash, 0) } else { put(mut g, i, .Air, 0) }
+        return
+    }
+    if chance(mut s, 400) { g[n + i] = life - 1 }
+}
+
+/// SMOKE: rises, spreads and vanishes.
+fn smoke(mut g: [u8], mut s: [u32], w: u64, i: u64) {
+    let n = g.len() / 4
+    let life = g[n + i]
+    if life <= 1 { put(mut g, i, .Air, 0); return }
+    g[n + i] = life - 1
+    let r = roll(mut s, 10)
+    let j = if r < 5 { i - w } else if r < 6 { i - w - 1 } else if r < 7 { i - w + 1 } else if r < 8 { i - 1 } else if r < 9 { i + 1 } else { i }
+    if g[j] == byte(.Air) { swap(mut g, s, i, j) }
+}
+
+/// ASH: falls, sinks and fertilizes the soil it lands on. Fertilized soil grows taller plants.
+fn ash(mut g: [u8], mut s: [u32], w: u64, h: u64, i: u64) {
+    if falls_like_dust(mut g, mut s, w, h, i, 800, true) { return }
+    let low = i + w
+    if g[low] == byte(.Soil) && chance(mut s, 15) {
+        g[low] = byte(.Compost)
+        put(mut g, i, .Air, 0)
+    } else if roll(mut s, 2500) == 0 {
+        put(mut g, i, .Air, 0)
+    }
+}

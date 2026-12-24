@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en-US">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Fluid in Blood</title>
+<style>
+  :root { --ink: #e9ecf6; --weak: #9aa1b8; --glass: rgba(14,15,22,.62); --line: rgba(255,255,255,.09) }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent }
+  html, body { margin: 0; height: 100%; background: #05060a; color: var(--ink); font: 13px/1.4 -apple-system, "Segoe UI", system-ui, sans-serif; overflow: hidden; user-select: none; -webkit-user-select: none }
+  #screen { position: fixed; inset: 0; width: 100vw; height: 100dvh; display: block; touch-action: none; cursor: none }
+  .glass { background: var(--glass); border: 1px solid var(--line); border-radius: 14px; backdrop-filter: blur(18px) saturate(1.3); -webkit-backdrop-filter: blur(18px) saturate(1.3) }
+  .ui { position: fixed; z-index: 3; transition: opacity .35s }
+  body.faded .ui { opacity: 0; pointer-events: none }
+  body.faded #sources { opacity: 0 }
+  button { font: inherit; color: var(--weak); background: none; border: 0; border-radius: 9px; cursor: pointer; padding: 6px 11px; white-space: nowrap }
+  button:hover { color: var(--ink); background: rgba(255,255,255,.06) }
+  button:focus-visible { outline: 2px solid #9db4ff; outline-offset: -2px }
+  button.active { color: #0b0c12; background: #eef0f8 }
+  [hidden] { display: none !important }
+  #scenes { top: 14px; left: 14px; display: flex; gap: 2px; padding: 4px }
+  #selector { display: none }
+  #actions { top: 14px; right: 14px; display: flex; gap: 2px; padding: 4px }
+  #actions .strong { color: #d9ceff }
+  #actions .strong:hover { color: #fff }
+  button.recording { color: #fff; background: #c81e3c }
+  #phrase { top: 62px; left: 14px; margin: 0; padding: 4px 10px; border-radius: 9px; background: rgba(8,9,14,.55); color: #c3c8da; max-width: calc(100vw - 28px) }
+  body.bright #phrase { color: #3c382f; background: rgba(255,252,245,.6) }
+  body.bright .glass { background: rgba(20,19,24,.8) }
+  #bar { bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; gap: 2px; padding: 5px; align-items: stretch }
+  #bar button, #release button { display: grid; justify-items: center; align-content: start; gap: 3px; padding: 7px 4px 5px; min-width: 57px; font-size: 11px }
+  #bar svg, #release svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+  #bar .sep { width: 1px; background: var(--line); margin: 6px 5px; flex: none }
+  #bar .plant { color: #b9a9ff }
+  #bar .plant:hover { color: #e0d8ff }
+  #bar .more-button { display: none }
+  #release { bottom: 92px; left: 50%; transform: translateX(-50%); padding: 8px 10px; display: grid; gap: 4px; max-width: calc(100vw - 16px) }
+  #release div { display: flex; flex-wrap: wrap; gap: 2px; align-items: center }
+  #release b { font-weight: 500; color: var(--weak); width: 76px; padding-left: 4px }
+  #tip { bottom: 92px; left: 50%; transform: translateX(-50%); margin: 0; padding: 5px 12px; white-space: nowrap; max-width: calc(100vw - 16px); overflow: hidden; text-overflow: ellipsis; opacity: 0; pointer-events: none }
+  #tip.ve { opacity: 1 }
+  #release:not([hidden]) ~ #tip { bottom: 224px }
+  #settings { top: 62px; right: 14px; width: 268px; padding: 14px 16px 16px; display: grid; gap: 11px; max-height: calc(100dvh - 180px); overflow-y: auto }
+  #settings label { display: grid; gap: 3px; color: var(--weak) }
+  #settings label span { display: flex; justify-content: space-between }
+  #settings output { color: var(--ink); font-variant-numeric: tabular-nums }
+  input[type=range] { width: 100%; accent-color: #c9d2ff; margin: 0 }
+  #palettes { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px }
+  #palettes button { padding: 0; height: 26px; border-radius: 7px; border: 2px solid transparent }
+  #palettes button.active { border-color: #fff }
+  #settings .connect { display: flex; gap: 4px; flex-wrap: wrap }
+  #settings .connect button { flex: 1; border: 1px solid var(--line) }
+  #settings .only-phone { display: none }
+  #settings .keys { margin: 2px 0 0; color: var(--weak); font-size: 11px; line-height: 1.7 }
+  kbd { font: inherit; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; color: var(--ink) }
+  #measured { margin: 0; color: rgba(160,168,195,.6); font-size: 10px }
+  #forget { bottom: 100px; right: 14px; color: var(--ink) }
+  #ring { position: fixed; z-index: 2; left: 0; top: 0; border: 1px solid rgba(255,255,255,.55); border-radius: 50%; pointer-events: none; mix-blend-mode: difference; transform: translate(-50%, -50%) }
+  #sources, #toys { position: fixed; inset: 0; pointer-events: none; z-index: 2; transition: opacity .35s; overflow: hidden }
+  .source { position: absolute; width: 38px; height: 38px; margin: -19px; border-radius: 50%; border: 1px solid rgba(255,255,255,.55); background: rgba(8,9,14,.42); pointer-events: auto; cursor: grab; display: grid; place-items: center; touch-action: none }
+  .source > svg { width: 20px; height: 20px; fill: none; stroke: #fff; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+  .source .aim { position: absolute; left: 50%; top: 50%; width: 0; height: 0 }
+  .source .aim i { position: absolute; left: 30px; top: -8px; width: 16px; height: 16px; border-radius: 50%; background: #fff; border: 4px solid rgba(8,9,14,.7); cursor: crosshair }
+  .toy { position: absolute; left: 0; top: 0; pointer-events: auto; cursor: grab; touch-action: none; filter: drop-shadow(0 6px 10px rgba(0,0,0,.5)) }
+  .toy > svg { width: 100%; height: 100%; display: block; overflow: visible }
+  .source .x, .toy .x { position: absolute; right: -9px; top: -9px; width: 18px; height: 18px; padding: 0; border-radius: 50%; background: #1a1b24; border: 1px solid var(--line); color: #fff; font-size: 12px; line-height: 16px; opacity: 0 }
+  .source:hover .x, .source.grab .x, .toy:hover .x, .toy.grab .x { opacity: 1 }
+  #notice { top: 100px; left: 50%; transform: translateX(-50%); padding: 7px 14px; opacity: 0; pointer-events: none; white-space: nowrap; max-width: calc(100vw - 16px); overflow: hidden; text-overflow: ellipsis }
+  #notice.ve { opacity: 1 }
+  body.faded #notice.ve { opacity: 1 }
+  @media (max-width: 1320px) { #scenes { top: 64px } #phrase { top: 112px } #settings { top: 112px } #notice { top: 148px } }
+  @media (max-width: 960px) { #bar button { min-width: 48px; font-size: 10px } }
+  @media (max-width: 640px) {
+    #scenes { display: none }
+    #selector { display: block; top: 10px; left: 8px; font: inherit; font-size: 15px; color: var(--ink); padding: 9px 12px; -webkit-appearance: none; appearance: none }
+    #actions { top: 10px; right: 8px }
+    #actions .only-wide { display: none }
+    #settings .only-phone { display: flex }
+    #phrase { top: 62px; left: 8px; max-width: calc(100vw - 16px) }
+    #settings { top: 60px; right: 8px; max-height: calc(100dvh - 160px) }
+    #notice { top: 110px; white-space: normal; width: calc(100vw - 32px); text-align: center }
+    #tip { white-space: normal; width: calc(100vw - 32px); text-align: center }
+    #bar { bottom: 8px; width: calc(100vw - 16px); flex-wrap: wrap; justify-content: space-between }
+    #bar button { flex: 1 0 18%; min-width: 0 }
+    #bar .extra, #bar .sep { display: none }
+    #bar .more-button { display: grid }
+    body.more #bar .extra { display: grid }
+    #release { width: calc(100vw - 16px) }
+    #release b { width: 100% }
+    #release button { min-width: 62px }
+    #forget { bottom: 84px; right: 8px }
+    .keys { display: none }
+  }
+</style>
+<canvas id="screen"></canvas>
+<div id="toys"></div>
+<div id="sources"></div>
+<div id="ring"></div>
+<nav id="scenes" class="ui glass" aria-label="Scenes"></nav>
+<select id="selector" class="ui glass" aria-label="Scene"></select>
+<p id="phrase" class="ui"></p>
+<div id="actions" class="ui glass">
+  <button class="strong" data-a="surprise">Surprise</button>
+  <button class="only-wide" data-a="record">Record gesture</button>
+  <button class="only-wide" data-a="hit">Beat</button>
+  <button class="only-wide" data-a="pause">Pause</button>
+  <button data-a="clear">Clear</button>
+  <button class="only-wide" data-a="save">Save PNG</button>
+  <button data-a="settings">Settings</button>
+</div>
+<aside id="settings" class="ui glass" hidden>
+  <div class="turnOn phone-only"><button data-a="record">Record gesture</button><button data-a="hit">Beat</button><button data-a="pause">Pause</button><button data-a="save">Save PNG</button></div>
+  <div id="palettes" aria-label="Palette"></div>
+  <label><span>Brush <output id="o-brush"></output></span><input id="brush" type="range" min="3" max="30" step="0.5" value="11"></label>
+  <label><span>Ink persistence <output id="o-persist"></output></span><input id="persist" type="range" min="0" max="100" value="60"></label>
+  <label><span>Viscosity <output id="o-visc"></output></span><input id="visc" type="range" min="0" max="100" value="0"></label>
+  <label><span>Gravity <output id="o-grav"></output></span><input id="grav" type="range" min="-100" max="100" value="0"></label>
+  <label><span>Swirls <output id="o-vort"></output></span><input id="vort" type="range" min="0" max="100" value="45"></label>
+  <div class="connect"><button id="mirror">Mirror</button><button id="mic">Listen to the mic</button></div>
+  <p class="keys"><kbd>1</kbd> a <kbd>0</kbd> tools · mouse wheel: brush<br><kbd>Q</kbd> <kbd>E</kbd> scenes · <kbd>P</kbd> palette · <kbd>R</kbd> surprise<br><kbd>G</kbd> records a gesture · <kbd>B</kbd> hit · <kbd>M</kbd> mirror<br><kbd>Space</kbd> pause · <kbd>C</kbd> clear · <kbd>S</kbd> save · <kbd>H</kbd> hide</p>
+  <p id="measured"></p>
+</aside>
+<button id="forget" class="ui glass" hidden></button>
+<div id="release" class="ui glass" hidden>
+  <div id="sources-menu"><b>Sources</b></div>
+  <div id="toys-menu"><b>Toys</b></div>
+</div>
+<p id="tip" class="ui glass"></p>
+<div id="bar" class="ui glass" role="toolbar" aria-label="Tools"></div>
+<div id="notice" class="ui glass"></div>
+<!--SCRIPT-->
+</html>

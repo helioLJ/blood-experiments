@@ -1,0 +1,117 @@
+/// The soundboard and the room: reflections in eight delay lines that mix together
+/// (a Hadamard network), a DC blocker and a soft limiter so it never clips.
+namespace piano
+
+const LINES: u64 = 8
+const LENGTH: u64 = 3200
+// [0] index  [1..9] delay of each line  [9..17] gain  [17..25] filter  [25..29] DC blocker
+// [29] limiter gain  [30] held peak  [31] samples it still holds
+const PEEK: u64 = 144            // the limiter looks 3 ms ahead
+const QUEUE: u64 = 32 + LINES * LENGTH
+pub const ROOM_SIZE: u64 = QUEUE + PEEK * 2 + 1
+const ROOF: f32 = 0.84
+const DATA: u64 = 32
+const RT60: f32 = 2.3
+const WET: f32 = 0.075
+
+pub fn room_prepare(mut s: [f32], b: u64, sr: f32) {
+    let primes: [f32; 8] = [1103.0, 1361.0, 1601.0, 1867.0, 2053.0, 2251.0, 2399.0, 2593.0]
+    for k in 0..LINES {
+        let len = std.f32.min(std.f32.floor(primes[k] * sr / 48000.0), (LENGTH - 1).to_f32())
+        s[b + 1 + k] = len
+        s[b + 9 + k] = std.f32.pow(10.0, -3.0 * len / (sr * RT60))
+    }
+}
+
+/// Safety net after the limiter: nothing goes above 0.89 (-1 dBFS).
+pub fn limit(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    if a <= ROOF { return x }
+    let y = ROOF + 0.045 * std.f32.tanh((a - ROOF) / 0.045)
+    std.f32.copysign(y, x)
+}
+
+/// Look-ahead limiter: delays the sound by 3 ms and is already turning down when the peak arrives.
+/// Returns the delayed, attenuated pair.
+fn contains(mut s: [f32], b: u64, l: f32, r: f32) -> (f32, f32) {
+    let peak_level = std.f32.max(std.f32.abs(l), std.f32.abs(r))
+    if peak_level >= s[b + 30] || s[b + 31] <= 0.0 {
+        s[b + 30] = peak_level
+        s[b + 31] = PEEK.to_f32() + 16.0
+    } else {
+        s[b + 31] -= 1.0
+    }
+    let target = if s[b + 30] > ROOF { ROOF / s[b + 30] } else { 1.0 }
+    let g = 1.0 - s[b + 29] // stored inverted: zeroed state = gain 1
+    let g = g + (target - g) * (if target < g { 0.04 } else { 0.00018 })
+    s[b + 29] = 1.0 - g
+    let p = s[b + QUEUE + PEEK * 2].to_u64() % PEEK
+    let o = b + QUEUE + p * 2
+    let (vl, vr) = (s[o], s[o + 1])
+    s[o] = l
+    s[o + 1] = r
+    s[b + QUEUE + PEEK * 2] = ((p + 1) % PEEK).to_f32()
+    (limit(vl * g), limit(vr * g))
+}
+
+pub fn room(mut s: [f32], b: u64, n: u64, gain_piece: f32, mut e: [f32], mut d: [f32]) {
+    let idx = s[b].to_u64()
+    let len: [u64; 8] = [0; 8]
+    let gain: [f32; 8] = [0.0; 8]
+    let lp: [f32; 8] = [0.0; 8]
+    for k in 0..LINES {
+        len[k] = s[b + 1 + k].to_u64()
+        gain[k] = s[b + 9 + k]
+        lp[k] = s[b + 17 + k]
+    }
+    let (xe, ye, xd, yd) = (s[b + 25], s[b + 26], s[b + 27], s[b + 28])
+    let o: [f32; 8] = [0.0; 8]
+    for i in 0..n {
+        let pos = idx + i
+        for k in 0..LINES {
+            let le = (pos + LENGTH - len[k]) % LENGTH
+            let q = s[b + DATA + k * LENGTH + le]
+            lp[k] += 0.55 * (q - lp[k])
+            if std.f32.abs(lp[k]) < 0.0000001 { lp[k] = 0.0 }
+            o[k] = lp[k] * gain[k]
+        }
+        let (me, md) = (o[0] - o[2] + o[4] - o[6], o[1] - o[3] + o[5] - o[7])
+        // 8x8 Hadamard in three rounds of sums and differences.
+        let jump: u64 = 1
+        while jump < LINES {
+            let j: u64 = 0
+            while j < LINES {
+                for k in j..j + jump {
+                    let (u, v) = (o[k], o[k + jump])
+                    o[k] = u + v
+                    o[k + jump] = u - v
+                }
+                j += jump * 2
+            }
+            jump *= 2
+        }
+        for k in 0..LINES {
+            let enter = if k % 2 == 0 { e[i] } else { d[i] }
+            let v = o[k] * 0.35355339 + enter * 0.5
+            s[b + DATA + k * LENGTH + pos % LENGTH] = v
+        }
+        let output_e = e[i] + me * WET
+        let output_d = d[i] + md * WET
+        // DC blocker.
+        ye = output_e - xe + 0.9975 * ye
+        xe = output_e
+        yd = output_d - xd + 0.9975 * yd
+        xd = output_d
+        if std.f32.abs(ye) < 0.0000001 { ye = 0.0 }
+        if std.f32.abs(yd) < 0.0000001 { yd = 0.0 }
+        let (l, r) = contains(mut s, b, ye * gain_piece, yd * gain_piece)
+        e[i] = l
+        d[i] = r
+    }
+    s[b] = ((idx + n) % LENGTH).to_f32()
+    for k in 0..LINES { s[b + 17 + k] = lp[k] }
+    s[b + 25] = xe
+    s[b + 26] = ye
+    s[b + 27] = xd
+    s[b + 28] = yd
+}

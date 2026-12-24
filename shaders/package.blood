@@ -1,0 +1,10 @@
+/// `shaders`: Blood is the WGSL compiler and validator; the GPU (WebGPU) only draws.
+Package {
+    name: "shaders"
+    toolchain: "0.0.20"
+    entry: "shaders.root"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "shader", source: .Blood, caps: [] }]
+    ffi: Ffi { symbols: ["shaders_*"] }
+}

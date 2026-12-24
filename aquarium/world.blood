@@ -1,0 +1,210 @@
+/// The aquarium world: dimensions, species, sand and scenery.
+///
+/// Everything is in "water units". The tank goes from -WIDTH to +WIDTH in x, from 0 to HEIGHT in y
+/// and from -DEPTH to +DEPTH in z. The front glass is the plane z = +DEPTH.
+namespace aquarium
+
+pub const WIDTH: f32 = 18.0
+pub const HEIGHT: f32 = 14.0
+pub const DEPTH: f32 = 9.0
+
+/// Each fish takes 16 consecutive numbers in the slice lent by JS.
+pub const STRIDE_LEN: u64 = 16
+pub const PX: u64 = 0
+pub const PY: u64 = 1
+pub const PZ: u64 = 2
+pub const VX: u64 = 3
+pub const VY: u64 = 4
+pub const VZ: u64 = 5
+/// Phase of the body's undulation: advances faster the more the fish swims.
+pub const PHASE: u64 = 6
+pub const SPECIES: u64 = 7
+pub const SIZE: u64 = 8
+/// Turning speed (rad/s), smoothed. The GPU bends the body and banks the fish with it.
+pub const TURN: u64 = 9
+/// Scare: 1.0 at the burst, gone in a few seconds.
+pub const FRIGHT: u64 = 10
+pub const HUNGER: u64 = 11
+pub const SEED: u64 = 12
+pub const SLOT: u64 = 13
+pub const STRAIN: u64 = 14
+pub const EATEN: u64 = 15
+
+pub const N_SPECIES_LIST: u64 = 8
+pub const NEON: u64 = 0
+pub const ANTHIAS: u64 = 1
+pub const TANG: u64 = 2
+pub const CLOWNFISH: u64 = 3
+pub const ANGELFISH: u64 = 4
+pub const VEIL: u64 = 5
+pub const SHARK: u64 = 6
+pub const MANTA: u64 = 7
+
+/// The temperament of a species.
+@derive(Copy)
+pub struct Species {
+    how_many: u64
+    size: f32
+    cruise: f32
+    maximum: f32
+    /// Distance a fish wants to keep from its neighbors.
+    separate: f32
+    align: f32
+    join: f32
+    /// Preferred height.
+    height: f32
+    /// How much the fish changes heading on its own.
+    wander: f32
+}
+
+pub fn species(i: u64) -> Species {
+    if i == NEON { return Species { how_many: 260, size: 0.76, cruise: 3.0, maximum: 8.5, separate: 0.82, align: 2.6, join: 1.2, height: 7.0, wander: 1.6 } }
+    if i == ANTHIAS { return Species { how_many: 140, size: 1.05, cruise: 2.1, maximum: 6.5, separate: 1.1, align: 1.8, join: 0.9, height: 4.6, wander: 2.0 } }
+    if i == TANG { return Species { how_many: 26, size: 1.75, cruise: 1.8, maximum: 5.5, separate: 1.9, align: 1.2, join: 0.7, height: 6.0, wander: 1.6 } }
+    if i == CLOWNFISH { return Species { how_many: 11, size: 1.3, cruise: 1.2, maximum: 4.5, separate: 1.2, align: 0.3, join: 0.3, height: 2.6, wander: 3.4 } }
+    if i == ANGELFISH { return Species { how_many: 9, size: 2.25, cruise: 1.1, maximum: 3.8, separate: 3.0, align: 0.3, join: 0.2, height: 6.5, wander: 0.9 } }
+    if i == VEIL { return Species { how_many: 5, size: 2.5, cruise: 0.75, maximum: 2.8, separate: 3.6, align: 0.0, join: 0.0, height: 8.0, wander: 0.8 } }
+    if i == SHARK { return Species { how_many: 1, size: 6.0, cruise: 2.2, maximum: 4.4, separate: 6.0, align: 0.0, join: 0.0, height: 9.0, wander: 0.5 } }
+    Species { how_many: 1, size: 5.2, cruise: 1.5, maximum: 2.6, separate: 6.0, align: 0.0, join: 0.0, height: 10.0, wander: 0.2 }
+}
+
+pub fn total() -> u32 {
+    let n: u64 = 0
+    for i in 0..N_SPECIES_LIST { n += species(i).how_many }
+    n.to_u32()
+}
+
+pub fn how_many(i: u32) -> u32 { species(i.to_u64()).how_many.to_u32() }
+
+// ---------------------------------------------------------------- randomness
+
+/// Mixes the bits (splitmix64). The same input always gives the same output: that is what
+/// makes the simulation repeatable from a seed.
+@overflow(wrap)
+pub fn blend(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+/// A number in [0, 1) determined by (seed, a, b).
+@overflow(wrap)
+pub fn luck(seed: u64, a: u64, b: u64) -> f32 {
+    let h = blend(blend(seed + a * 0x100000001b3) + b)
+    (h >> 40).to_f32() / 16777216.0
+}
+
+pub fn between(seed: u64, a: u64, b: u64, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * luck(seed, a, b) }
+
+// ---------------------------------------------------------------- sand
+
+/// Height of the sand: soft dunes rising toward the back of the scenery.
+pub fn height(x: f32, z: f32) -> f32 {
+    let dune = 0.45 * std.f32.sin(x * 0.23 + 1.0) * std.f32.cos(z * 0.31) + 0.22 * std.f32.sin(x * 0.57 + z * 0.43)
+    let behind = std.num.clamp<f32>((-z - 3.0) / 22.0, 0.0, 1.0)
+    0.75 + dune + behind * behind * 4.0
+}
+
+// ---------------------------------------------------------------- scenery
+
+pub const N_ROCKS: u64 = 26
+pub const N_PLANTS: u64 = 150
+/// Rocks: x, y, z, radius. Plants: x, y, z, kind, scale, hue.
+pub const SCENERY: u64 = N_ROCKS * 4 + N_PLANTS * 6
+
+pub const ALGA: u64 = 0
+pub const CORAL_BRANCH: u64 = 1
+pub const CORAL_BRAIN: u64 = 2
+pub const CORAL_FAN: u64 = 3
+pub const SPONGE: u64 = 4
+pub const ANEMONE: u64 = 5
+
+/// Where the clownfish's anemone lives.
+pub const CELL_X: f32 = 6.5
+pub const CELL_Z: f32 = 3.0
+
+/// Builds the reef: two rocky slopes framing a valley in the middle.
+pub fn assemble_scenery(mut c: [f32], seed: u32) {
+    if c.len < SCENERY { return }
+    let s = seed.to_u64()
+    // (x, z, radius) of the main rocks; randomness only nudges them a little.
+    let stones: [(f32, f32, f32); 14] = [
+        (-14.5, -3.5, 3.4), (-11.0, -5.5, 2.6), (-16.0, 2.0, 2.2), (-12.5, 1.0, 1.4), (-8.0, -7.0, 1.8)
+        (14.0, -4.0, 3.6), (10.5, -6.5, 2.4), (16.0, 1.5, 2.0), (12.0, -0.5, 1.3), (6.5, 3.0, 1.1)
+        (-2.0, -7.5, 1.9), (2.5, -8.2, 1.3), (-6.0, 4.5, 0.7), (2.0, 5.5, 0.5)
+    ]
+    for i in 0..N_ROCKS {
+        let x: f32 = 0.0
+        let z: f32 = 0.0
+        let r: f32 = 1.0
+        if i < 14 {
+            let p = stones[i]
+            x = p.0 + between(s, i, 1, -0.4, 0.4)
+            z = p.1 + between(s, i, 2, -0.4, 0.4)
+            r = p.2 * between(s, i, 3, 0.9, 1.1)
+        } else {
+            // Far away, behind the tank: silhouettes that vanish into the haze.
+            x = between(s, i, 1, -40.0, 40.0)
+            z = between(s, i, 2, -34.0, -15.0)
+            r = between(s, i, 3, 2.5, 7.0)
+            if std.f32.abs(x) < 9.0 { r *= 0.6 }
+        }
+        c[i * 4] = x
+        c[i * 4 + 1] = height(x, z) + r * 0.15
+        c[i * 4 + 2] = z
+        c[i * 4 + 3] = r
+    }
+    let base = N_ROCKS * 4
+    for k in 0..N_PLANTS {
+        let o = base + k * 6
+        let kind: u64 = ALGA
+        let x: f32 = 0.0
+        let z: f32 = 0.0
+        let y: f32 = 0.0
+        let scale: f32 = 1.0
+        if k == 0 {
+            kind = ANEMONE
+            x = c[9 * 4]
+            z = c[9 * 4 + 2]
+            y = c[9 * 4 + 1] + c[9 * 4 + 3] * 0.78
+            scale = 1.35
+        } else if k < 70 {
+            // Corals sitting on the tops and sides of the main rocks.
+            let r = blend(s + k * 31) % 13
+            let ri = if r == 9 { 8 } else { r }
+            let ang = between(s, k, 4, 0.0, std.f32.TAU)
+            let tilt = between(s, k, 5, 0.05, 0.95)
+            let radius = c[ri * 4 + 3]
+            x = c[ri * 4] + std.f32.cos(ang) * std.f32.sin(tilt) * radius * 0.95
+            z = c[ri * 4 + 2] + std.f32.sin(ang) * std.f32.sin(tilt) * radius * 0.95
+            y = c[ri * 4 + 1] + std.f32.cos(tilt) * radius * 0.85
+            kind = CORAL_BRANCH + blend(s + k * 77) % 4
+            scale = between(s, k, 6, 0.6, 1.5)
+            if kind == CORAL_FAN { scale *= 1.2 }
+        } else if k < 82 {
+            kind = ANEMONE
+            x = between(s, k, 4, -17.0, 17.0)
+            z = between(s, k, 5, -5.0, 7.0)
+            if std.f32.abs(x) < 5.0 { x += 9.0 }
+            y = height(x, z)
+            scale = between(s, k, 6, 0.4, 0.7)
+        } else {
+            // Kelp in thickets: on the sides and in the back, so it does not block the valley.
+            let thicket = (k - 82) / 8
+            let side: f32 = if thicket % 2 == 0 { -1.0 } else { 1.0 }
+            let mx = side * between(s, thicket, 8, 7.0, 19.0)
+            let mz = between(s, thicket, 9, -10.0, 0.0)
+            x = mx + between(s, k, 4, -1.2, 1.2)
+            z = mz + between(s, k, 5, -1.0, 1.0)
+            y = height(x, z) - 0.1
+            scale = between(s, k, 6, 0.6, 1.5)
+        }
+        c[o] = x
+        c[o + 1] = y
+        c[o + 2] = z
+        c[o + 3] = kind.to_f32()
+        c[o + 4] = scale
+        c[o + 5] = luck(s, k, 7)
+    }
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Builds a project and opens it in the browser: ./run fluid
+set -eu
+cd "$(dirname "$0")"
+[ -n "${1:-}" ] && [ -f "$1/package.blood" ] || { echo "usage: ./run garden | piano | aquarium | shaders | crash | fluid" >&2; exit 2; }
+[ -d tools/node_modules ] || (cd tools && bun install)
+bun tools/build.mjs "$1"
+[ "${2:-}" = --build-only ] || open "bin/$1.html"

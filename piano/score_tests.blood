@@ -1,0 +1,142 @@
+namespace piano
+
+fn u16le(mut d: Vec<u8>, v: u64) {
+    d.push((v % 256).to_u8())
+    d.push((v / 256 % 256).to_u8())
+}
+
+fn u32le(mut d: Vec<u8>, v: u64) {
+    u16le(mut d, v % 65536)
+    u16le(mut d, v / 65536)
+}
+
+/// A little tune in the converter's format: (tick, duration, pitch, hand), 60 bpm, 4/4 time.
+fn score(pedal: u8, notes: Vec<(u64, u64, u8, u8)>) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for c in [80u8, 78u8, 79u8, 49u8] { d.push(c) }
+    u16le(mut d, notes.len())
+    u16le(mut d, 1)
+    u16le(mut d, 384)
+    u16le(mut d, 0)
+    for c in [pedal, 0u8, 0u8, 4u8] { d.push(c) }
+    u16le(mut d, 100)
+    u32le(mut d, 0)
+    u16le(mut d, 600)
+    for n in notes {
+        u32le(mut d, n.0)
+        u16le(mut d, n.1)
+        d.push(n.2)
+        d.push(150u8)
+        d.push(n.3)
+    }
+    d
+}
+
+fn assemble(d: Vec<u8>) -> Vec<f32> {
+    let ag: Vec<f32> = Vec.filled(SCHEDULE, 0.0)
+    let n = arrange(d.view_of(), mut ag.items.slice_mut(0, SCHEDULE))
+    assert n > 0
+    ag
+}
+
+fn scale() -> Vec<(u64, u64, u8, u8)> {
+    let v: Vec<(u64, u64, u8, u8)> = []
+    for i in 0..24u64 {
+        if i % 4 == 0 { v.push((i * 48, 192, (36 + i / 4).to_u8(), 1u8)) }
+        v.push((i * 48, 96, (60 + i % 8).to_u8(), 0u8))
+    }
+    v
+}
+
+test "events come out in order and every pressed key is released" {
+    let ag = assemble(score(1u8, scale()))
+    let total = ag[1].to_u64()
+    let pressed: [i64; 128] = [0; 128]
+    let before: f32 = -1.0
+    for k in 0..total {
+        let e = EVENTS + k * 4
+        assert ag[e] >= before
+        before = ag[e]
+        let pitch = ag[e + 2].to_u64()
+        if ag[e + 1] == EV_PLAY || ag[e + 1] == EV_PLAY_MELODY {
+            assert pressed[pitch] == 0
+            pressed[pitch] = 1
+        } else if ag[e + 1] == EV_LOOSE {
+            assert pressed[pitch] == 1
+            pressed[pitch] = 0
+        }
+    }
+    for a in pressed { assert a == 0 }
+    assert ag[2] >= before
+}
+
+test "the melody sings louder than the accompaniment and at 60 bpm a beat lasts one second" {
+    let v: Vec<(u64, u64, u8, u8)> = [(0, 96, 48u8, 1u8), (0, 96, 64u8, 0u8), (0, 96, 72u8, 0u8), (96, 96, 74u8, 0u8), (4000, 96, 72u8, 0u8)]
+    let ag = assemble(score(0u8, v))
+    assert ag[0].to_u64() == 5
+    let left = NOTES
+    let middle = NOTES + STEP_NOTE
+    let up = NOTES + STEP_NOTE * 2
+    assert ag[left + 4] == LEFT
+    assert ag[middle + 4] == RIGHT
+    assert ag[up + 4] == MELODY
+    assert ag[up + 3] > ag[middle + 3] * 1.2
+    let hard = ag[NOTES + STEP_NOTE * 3] - ag[up]
+    assert std.f32.abs(hard - 1.0) < 0.05
+}
+
+test "seeking restores the cursor and the pedal, and the music ends in silence" {
+    let ag = assemble(score(1u8, scale()))
+    let s: Vec<f32> = Vec.filled(STATE, 0.0)
+    prepare(mut s.items.slice_mut(0, STATE), 8000.0)
+    seek(mut s.items.slice_mut(0, STATE), ag.view_of(), 5.0)
+    assert position(s.view_of()) == 5.0
+    assert first_event(ag.view_of(), 0.0) == 0
+    assert first_event(ag.view_of(), 1000.0) == ag[1].to_u64()
+    let middle = first_event(ag.view_of(), 5.0)
+    assert ag[EVENTS + middle * 4] >= 5.0
+    assert ag[EVENTS + (middle - 1) * 4] < 5.0
+
+    seek(mut s.items.slice_mut(0, STATE), ag.view_of(), 0.0)
+    let e: Vec<f32> = Vec.filled(128, 0.0)
+    let d: Vec<f32> = Vec.filled(128, 0.0)
+    let blocks = ((ag[2] + 9.0) * 8000.0 / 128.0).to_u64()
+    let peak_level: f32 = 0.0
+    for i in 0..blocks {
+        block(mut s.items.slice_mut(0, STATE), ag.view_of(), 1, 1.0, mut e.items.slice_mut(0, 128), mut d.items.slice_mut(0, 128))
+        if i + 20 > blocks {
+            for x in e { peak_level = std.f32.max(peak_level, std.f32.abs(x)) }
+        }
+    }
+    assert peak_level < 0.0005
+    assert sounding(s.view_of()) == 0
+}
+
+test "the keyboard has 52 white keys and the black ones sit between them" {
+    let t: Vec<f32> = Vec.filled(KEYS * 4, 0.0)
+    keyboard(mut t.items.slice_mut(0, KEYS * 4))
+    let white: u64 = 0
+    let before: f32 = -1.0
+    for k in 0..KEYS {
+        assert t[k * 4] > before
+        before = t[k * 4]
+        if t[k * 4 + 2] == 0.0 { white += 1 }
+    }
+    assert white == WHITE
+    assert std.f32.abs(t[87 * 4] + t[87 * 4 + 1] - 1.0) < 0.0001
+}
+
+/// The melody ribbon must not loop: a repeated pitch goes straight down, and nothing overshoots the notes.
+test "the melody ribbon goes straight down on a repeated note and never overshoots" {
+    let outside: u64 = 0
+    let crooked: u64 = 0
+    for k in 0..21u64 {
+        let u = k.to_f32() / 20.0
+        let straight = curve(0.2, 0.8, 0.8, 0.1, u)
+        if straight < 0.7999 || straight > 0.8001 { crooked += 1 }
+        let rise = curve(0.1, 0.2, 0.8, 0.3, u)
+        if rise < 0.1999 || rise > 0.8001 { outside += 1 }
+    }
+    std.test.assert_eq("repeated note goes straight down", crooked, 0u64)
+    std.test.assert_eq("the curve stays between the notes", outside, 0u64)
+}

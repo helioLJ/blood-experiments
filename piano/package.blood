@@ -1,0 +1,8 @@
+/// `piano`: a Beethoven concert. Synthesis, schedule, sparks and smoke in WebAssembly.
+Package {
+    name: "piano"
+    toolchain: "0.0.20"
+    entry: "piano.root"
+    caps: []
+    ffi: Ffi { symbols: ["piano_*"] }
+}

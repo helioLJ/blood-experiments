@@ -1,0 +1,281 @@
+namespace garden
+
+const W: u64 = 40
+const H: u64 = 40
+const N: u64 = W * H
+
+/// A small empty world, with only the stone frame.
+struct Box {
+    g: Vec<u8>
+    p: Vec<f32>
+    s: Vec<u32>
+}
+
+fn box(world_seed: u32) -> Box {
+    let c = Box { g: Vec.filled(N * 4, 0u8), p: Vec.filled(MAX_NODES * STRIDE_LEN, 0.0f32), s: Vec.filled(STATE, 0u32) }
+    c.s[LUCK] = world_seed | 1
+    for x in 0..W {
+        c.g[x] = byte(.Stone)
+        c.g[(H - 1) * W + x] = byte(.Stone)
+    }
+    for y in 0..H {
+        c.g[y * W] = byte(.Stone)
+        c.g[y * W + W - 1] = byte(.Stone)
+    }
+    c
+}
+
+fn put_block(mut c: Box, x0: u64, y0: u64, x1: u64, y1: u64, m: Material, extra: u8) {
+    for y in y0..y1 {
+        for x in x0..x1 {
+            c.g[y * W + x] = byte(m)
+            c.g[N + y * W + x] = extra
+        }
+    }
+}
+
+fn walk(mut c: Box, steps: u64, sun: u32) {
+    for _ in 0..steps {
+        step(mut c.g.items.slice_mut(0, N * 4), mut c.p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut c.s.items.slice_mut(0, STATE), W, H, sun)
+    }
+}
+
+fn grow_n(mut c: Box, steps: u64) {
+    for _ in 0..steps {
+        let _ = grow(mut c.g.items.slice_mut(0, N * 4), mut c.p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut c.s.items.slice_mut(0, STATE), W, H)
+    }
+}
+
+fn count(c: Box, m: Material) -> u64 {
+    let q: u64 = 0
+    for i in 0..N {
+        if c.g[i] == byte(m) { q += 1 }
+    }
+    q
+}
+
+/// Loose water plus the water stored in the soil.
+fn moisture_total(c: Box) -> u64 {
+    let q: u64 = 0
+    for i in 0..N {
+        match material(c.g[i]) {
+            .Water => q += 100,
+            .Soil | .Compost => q += c.g[N + i].to_u64(),
+            _ => {}
+        }
+    }
+    q
+}
+
+fn height_average(c: Box, m: Material) -> u64 {
+    let (sum, q): (u64, u64) = (0, 0)
+    for i in 0..N {
+        if c.g[i] == byte(m) { sum += i / W; q += 1 }
+    }
+    sum / std.num.max<u64>(q, 1)
+}
+
+test "water falls and neither vanishes nor multiplies" (seed: u64) {
+    let c = box(seed.to_u32() + 7)
+    put_block(mut c, 10, 3, 20, 12, .Water, 0)
+    let before = count(c, .Water)
+    walk(mut c, 200, 0)
+    assert count(c, .Water) == before
+    assert height_average(c, .Water) > 33
+}
+
+test "soaking the soil stores the water: the total is conserved" (seed: u64) {
+    let c = box(seed.to_u32() + 3)
+    put_block(mut c, 1, 30, W - 1, H - 1, .Soil, 10)
+    put_block(mut c, 5, 5, 30, 12, .Water, 0)
+    let before = moisture_total(c)
+    walk(mut c, 300, 0)
+    assert moisture_total(c) == before
+    assert count(c, .Water) < 25 * 7
+}
+
+test "loose soil makes a pile, not a column" (seed: u64) {
+    let c = box(seed.to_u32() + 11)
+    put_block(mut c, 19, 5, 22, 35, .Soil, 0)
+    let before = count(c, .Soil)
+    walk(mut c, 300, 0)
+    assert count(c, .Soil) == before
+    assert height_average(c, .Soil) > 30
+}
+
+test "a dry seed does not germinate" (seed: u64) {
+    let c = box(seed.to_u32() + 5)
+    put_block(mut c, 1, 34, W - 1, H - 1, .Soil, 0)
+    put_block(mut c, 20, 33, 21, 34, .Seed, 0)
+    walk(mut c, 600, 0)
+    assert count(c, .Plant) == 0
+}
+
+test "a seed in moist soil germinates and the stem grows upward" (seed: u64) {
+    let c = box(seed.to_u32() + 9)
+    put_block(mut c, 1, 34, W - 1, H - 1, .Soil, 120)
+    put_block(mut c, 20, 33, 21, 34, .Seed, 0)
+    walk(mut c, 600, 0)
+    assert count(c, .Plant) > 0
+    let low = height_average(c, .Plant)
+    grow_n(mut c, 200)
+    assert height_average(c, .Plant) < low
+}
+
+test "a hand-planted seed sprouts between two plants, a wind-blown one does not" (seed: u64) {
+    let hand = box(seed.to_u32() + 31)
+    let wind = box(seed.to_u32() + 31)
+    put_block(mut hand, 1, 36, W - 1, H - 1, .Soil, 120)
+    put_block(mut wind, 1, 36, W - 1, H - 1, .Soil, 120)
+    put_block(mut hand, 10, 35, 11, 36, .Seed, 0)
+    put_block(mut wind, 10, 35, 11, 36, .Seed, 0)
+    walk(mut hand, 600, 0)
+    walk(mut wind, 600, 0)
+    put_block(mut hand, 28, 35, 29, 36, .Seed, OF_HAND)
+    put_block(mut wind, 28, 35, 29, 36, .Seed, 0)
+    walk(mut hand, 600, 0)
+    walk(mut wind, 600, 0)
+    assert hand.s[8] == 2
+    assert wind.s[8] == 1
+}
+
+test "the seed passes through the grass and germinates in the ground" (seed: u64) {
+    let c = box(seed.to_u32() + 21)
+    put_block(mut c, 1, 36, W - 1, H - 1, .Soil, 120)
+    put_block(mut c, 20, 33, 21, 36, .Plant, 0)
+    put_block(mut c, 20, 32, 21, 33, .Seed, 0)
+    walk(mut c, 600, 0)
+    assert count(c, .Seed) == 0
+    assert c.p[KIND] != 0.0
+}
+
+test "water poured on the slope passes through the stems and ends up below" (seed: u64) {
+    let c = box(seed.to_u32() + 31)
+    // A stone staircase going down to the right, full of standing stems.
+    for x in 1..W - 1 {
+        let top = std.num.min<u64>(14 + x * 2 / 3, H - 6)
+        put_block(mut c, x, top, x + 1, H - 1, .Stone, 0)
+    }
+    for x in 0..8u64 {
+        let column = 6 + x * 3
+        put_block(mut c, column, 6, column + 1, std.num.min<u64>(14 + column * 2 / 3, H - 6), .Plant, 0)
+    }
+    // Dense grass halfway down, like a wall.
+    put_block(mut c, 16, 21, 22, 24, .Plant, 0)
+    put_block(mut c, 3, 6, 12, 12, .Water, 0)
+    let before = count(c, .Water)
+    let plants = count(c, .Plant)
+    walk(mut c, 260, 0)
+    assert count(c, .Water) == before
+    assert count(c, .Plant) == plants
+    assert height_average(c, .Water) >= 30
+}
+
+test "a seed in water sinks or rots, it does not form a string" (seed: u64) {
+    let c = box(seed.to_u32() + 41)
+    put_block(mut c, 1, 20, W - 1, H - 1, .Water, 0)
+    put_block(mut c, 5, 19, 35, 20, .Seed, 0)
+    walk(mut c, 1200, 0)
+    assert count(c, .Seed) < 3
+}
+
+test "a burned plant becomes ember and then ash" (seed: u64) {
+    let c = box(seed.to_u32() + 51)
+    put_block(mut c, 1, 36, W - 1, H - 1, .Stone, 0)
+    put_block(mut c, 10, 33, 30, 36, .Plant, 0)
+    put_block(mut c, 10, 35, 30, 36, .Fire, IN_FUEL + 40)
+    walk(mut c, 130, 0)
+    assert count(c, .Ember) > 0
+    walk(mut c, 900, 0)
+    assert count(c, .Ember) == 0
+    assert count(c, .Ash) > 0
+}
+
+test "the caption can tell when the soil is dry" {
+    let c = box(1)
+    put_block(mut c, 1, 30, 20, 31, .Soil, 0)
+    put_block(mut c, 20, 30, W - 1, 31, .Soil, 90)
+    assert look(c.g, c.p, W, H, 5, 30) == 2
+    assert look(c.g, c.p, W, H, 25, 30) == 20
+}
+
+test "fire consumes the whole plant and dies out" (seed: u64) {
+    let c = box(seed.to_u32() + 1)
+    put_block(mut c, 18, 10, 22, 38, .Plant, 0)
+    put_block(mut c, 18, 37, 22, 38, .Fire, IN_FUEL + 40)
+    walk(mut c, 600, 0)
+    assert count(c, .Plant) == 0
+    assert count(c, .Fire) == 0
+}
+
+test "water puts out the fire" (seed: u64) {
+    let c = box(seed.to_u32() + 13)
+    put_block(mut c, 1, 36, W - 1, H - 1, .Fire, 60)
+    put_block(mut c, 1, 10, W - 1, 24, .Water, 0)
+    walk(mut c, 80, 0)
+    assert count(c, .Fire) == 0
+}
+
+test "painting anywhere and simulating never breaks the frame" (seed: u64) {
+    let c = box(seed.to_u32() * 977 + 1)
+    for _ in 0..40 {
+        let x = roll(mut c.s.items.slice_mut(0, STATE), 60).to_i64().to_i32() - 10
+        let y = roll(mut c.s.items.slice_mut(0, STATE), 60).to_i64().to_i32() - 10
+        let what = roll(mut c.s.items.slice_mut(0, STATE), 11)
+        // Everything except erase and stone, which could hide a leak.
+        let ink = if what < 2 { 4u32 } else { what }
+        paint(mut c.g.items.slice_mut(0, N * 4), mut c.s.items.slice_mut(0, STATE), W, H, x, y, 6, ink)
+        walk(mut c, 8, 1)
+    }
+    for x in 0..W {
+        assert c.g[x] == byte(.Stone)
+        assert c.g[(H - 1) * W + x] == byte(.Stone)
+    }
+    for y in 0..H {
+        assert c.g[y * W] == byte(.Stone)
+        assert c.g[y * W + W - 1] == byte(.Stone)
+    }
+}
+
+test "the initial garden has a lake and plants and survives on its own" {
+    let (w, h): (u64, u64) = (240, 160)
+    let g: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let p: Vec<f32> = Vec.filled(MAX_NODES * STRIDE_LEN, 0.0f32)
+    let s: Vec<u32> = Vec.filled(STATE, 0u32)
+    compose(mut g.items.slice_mut(0, w * h * 4), mut p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut s.items.slice_mut(0, STATE), w, h, 2026)
+    assert s[TARGET] > 200
+    for _ in 0..3000 {
+        step(mut g.items.slice_mut(0, w * h * 4), mut p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut s.items.slice_mut(0, STATE), w, h, 1)
+        let _ = weather(mut g.items.slice_mut(0, w * h * 4), mut p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut s.items.slice_mut(0, STATE), w, h, 0)
+        let _ = grow(mut g.items.slice_mut(0, w * h * 4), mut p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut s.items.slice_mut(0, STATE), w, h)
+    }
+    assert s[ROOTS] >= 4
+    assert s[WATER] > s[TARGET] / 3
+}
+
+test "in the real garden, water from the slope reaches the lake" {
+    let (w, h): (u64, u64) = (320, 200)
+    let g: Vec<u8> = Vec.filled(w * h * 4, 0u8)
+    let p: Vec<f32> = Vec.filled(MAX_NODES * STRIDE_LEN, 0.0f32)
+    let s: Vec<u32> = Vec.filled(STATE, 0u32)
+    compose(mut g.items.slice_mut(0, w * h * 4), mut p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut s.items.slice_mut(0, STATE), w, h, 2026)
+    // Three buckets: at the top, on the first terrace and on the second. Soaked soil no longer drinks.
+    for i in 0..w * h {
+        if g[i] == byte(.Soil) { g[w * h + i] = 255 }
+    }
+    for x0 in [6u64, 56, 116] {
+        for y in 80..90u64 {
+            for x in x0..x0 + 12 { g[y * w + x] = byte(.Water) }
+        }
+    }
+    for _ in 0..3000 {
+        step(mut g.items.slice_mut(0, w * h * 4), mut p.items.slice_mut(0, MAX_NODES * STRIDE_LEN), mut s.items.slice_mut(0, STATE), w, h, 0)
+    }
+    let prey: u64 = 0
+    for y in 0..h {
+        for x in 0..w * 54 / 100 {
+            if g[y * w + x] == byte(.Water) { prey += 1 }
+        }
+    }
+    assert prey < 30
+}

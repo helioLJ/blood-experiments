@@ -1,0 +1,99 @@
+/// The concert clock: walks the schedule and tells the piano when to strike each key.
+namespace piano
+
+/// First event at `t` or later (binary search).
+pub fn first_event(ag: [f32], t: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = ag[1].to_u64()
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if ag[EVENTS + middle * 4] < t { lo = middle + 1 } else { hi = middle }
+    }
+    lo
+}
+
+/// Jumps to `t` seconds: releases everything the schedule was holding and restores the pedal.
+pub fn seek(mut s: [f32], ag: [f32], t: f32) {
+    if s.len() < STATE || ag.len() < SCHEDULE { return }
+    let from = std.f32.max(t, 0.0)
+    for v in 0..VOICES {
+        let b = V0 + v * VOICE
+        if s[b + ALIVE] == 0.0 {
+            s[b + PREY] = 0.0
+            s[b + REPEATED] = 1.0
+        }
+    }
+    let n = first_event(ag, from)
+    let pedal: f32 = 0.0
+    let k = n
+    while k > 0 {
+        k -= 1
+        let kind = ag[EVENTS + k * 4 + 1]
+        if kind == EV_PEDAL_DOWN { pedal = 1.0; break }
+        if kind == EV_PEDAL_RISE { break }
+    }
+    s[PEDAL] = pedal
+    s[CURSOR] = n.to_f32()
+    s[GAIN_PIECE] = ag[3]
+    s[POS_S] = std.f32.floor(from)
+    s[POS_F] = from - std.f32.floor(from)
+}
+
+/// Stops the schedule without cutting the sound: the keys go up and the damper does the rest.
+pub fn silence(mut s: [f32]) {
+    if s.len() < STATE { return }
+    s[PEDAL] = 0.0
+    for v in 0..VOICES {
+        let b = V0 + v * VOICE
+        if s[b + ALIVE] == 0.0 { s[b + PREY] = 0.0 }
+    }
+}
+
+fn dispatch(mut s: [f32], ag: [f32]) {
+    let total = ag[1].to_u64()
+    let now = s[POS_S] + s[POS_F]
+    let k = s[CURSOR].to_u64()
+    while k < total && ag[EVENTS + k * 4] <= now {
+        let e = EVENTS + k * 4
+        let kind = ag[e + 1]
+        if kind == EV_PLAY { attack(mut s, ag[e + 2], ag[e + 3], 0.0) }
+        else if kind == EV_PLAY_MELODY { if s[TEACH] == 0.0 { attack(mut s, ag[e + 2], ag[e + 3], 0.0) } }
+        else if kind == EV_LOOSE { wide(mut s, ag[e + 2], 0.0) }
+        else if kind == EV_PEDAL_DOWN { s[PEDAL] = 1.0 }
+        else { s[PEDAL] = 0.0 }
+        k += 1
+    }
+    s[CURSOR] = k.to_f32()
+}
+
+/// Turns on "teach me" mode and says how far the clock may go (negative = free).
+pub fn teach(mut s: [f32], on: u32, limit: f32) {
+    if s.len() < STATE { return }
+    s[TEACH] = if on > 0 { 1.0 } else { 0.0 }
+    s[LIMIT] = limit
+}
+
+/// Fills a stereo block. `speed` accelerates the clock, not the pitch.
+pub fn block(mut s: [f32], ag: [f32], playing: u32, speed: f32, mut left: [f32], mut dir: [f32]) {
+    if s.len() < STATE || ag.len() < SCHEDULE { return }
+    let total = std.num.min<u64>(left.len(), dir.len())
+    let done: u64 = 0
+    while done < total {
+        let n = std.num.min<u64>(total - done, BLOCK)
+        if playing > 0 {
+            dispatch(mut s, ag)
+            let advance = n.to_f32() / s[SR] * speed
+            // Teach me: the clock waits right before the note that still has to be played.
+            if s[TEACH] > 0.0 && s[LIMIT] >= 0.0 {
+                advance = std.f32.clamp(s[LIMIT] - s[POS_S] - s[POS_F], 0.0, advance)
+            }
+            s[POS_F] += advance
+            if s[POS_F] >= 1.0 {
+                s[POS_F] -= 1.0
+                s[POS_S] += 1.0
+            }
+        }
+        chunk(mut s, n, mut left, mut dir, done)
+        done += n
+    }
+}

@@ -1,0 +1,459 @@
+/// The truck box: the cargo travels INSIDE it and only leaves through an opening that exists.
+///
+/// While inside, each crate is a point with a half edge, stored in the box's
+/// factory dimensions (x length, y height, z width). Its position in the world is
+/// interpolated from the box's own nodes: it dents and the cargo goes along, never
+/// passing through a wall. The same information (latch and angle of each door) draws the
+/// doors and decides whether a crate can get through.
+namespace crash
+
+// Fields of a truck box (M_CARGO + car * CARGO_F).
+pub const B_ACTIVE: u64 = 0
+pub const B_LATCH: u64 = 1      // 1: the latch gave way
+pub const B_TORN_OFF: u64 = 2  // bit 0 left, bit 1 right
+pub const B_INSIDE: u64 = 3      // bit i: crate i is still inside
+pub const B_ANGLE: u64 = 4      // [2] opening of each door, in radians
+pub const B_TURN: u64 = 6        // [2] angular velocity
+pub const B_VEL: u64 = 8         // [3] velocity of the box on the previous frame
+pub const B_ORIGIN: u64 = 11     // [3] middle of the floor, at the rear mouth
+pub const B_FRONT: u64 = 14     // [3]
+pub const B_UP: u64 = 17       // [3]
+pub const B_HINGE: u64 = 20  // [2][3]
+pub const B_LOOSE: u64 = 26      // [2][8] torn-off door: p(3) v(3) turn turn_speed
+pub const B_BOXES: u64 = 42     // [8][9] rest(3) velocity in the box(3) world(3)
+pub const BOXES_IN_CARGO: u64 = 8
+
+// Inner dimensions of the box, in the truck's factory coordinates.
+pub const CARGO_X0: f32 = -3.6     // rear mouth (hinges)
+pub const CARGO_X1: f32 = 0.82     // front wall
+pub const CARGO_Y0: f32 = 1.5      // floor
+pub const CARGO_Y1: f32 = 3.1      // ceiling
+pub const CARGO_Z: f32 = 1.2       // half width
+pub const HALF_BOX: f32 = 0.3
+/// Opening from which a crate fits through the door.
+pub const DOOR_PASS_BY: f32 = 1.0
+pub const DOOR_MAX: f32 = 2.4
+
+/// Resets the box of car `c` as new: doors closed and eight crates at the back.
+pub fn fresh_cargo(mut m: [f32], k: [u32], c: u64, kind: u32) {
+    let b = M_CARGO + c * CARGO_F
+    for i in 0..CARGO_F { m[b + i] = 0.0 }
+    if kind != TRUCK { return }
+    m[b + B_ACTIVE] = 1.0
+    m[b + B_INSIDE] = 255.0
+    for i in 0..BOXES_IN_CARGO {
+        let p = b + B_BOXES + i * 9
+        m[p] = -2.95 + (i / 4).to_f32() * 0.68
+        m[p + 1] = CARGO_Y0 + HALF_BOX + ((i / 2) % 2).to_f32() * 0.62
+        m[p + 2] = ((i % 2).to_f32() - 0.5) * 1.1
+    }
+    basis(mut m, k, c)
+    cargo_pack(mut m, k, c)
+    place(mut m, k, c)
+}
+
+/// Stores the current velocity as the reference: leaving the start line does not throw the cargo.
+pub fn cargo_pack(mut m: [f32], k: [u32], c: u64) {
+    let b = M_CARGO + c * CARGO_F
+    if m[b + B_ACTIVE] == 0.0 { return }
+    let (vx, vy, vz) = cargo_velocity(m, k, c)
+    m[b + B_VEL] = vx
+    m[b + B_VEL + 1] = vy
+    m[b + B_VEL + 2] = vz
+}
+
+fn cargo_velocity(m: [f32], k: [u32], c: u64) -> (f32, f32, f32) {
+    let base = k[K_CARS + c * CAR_K + 1].to_u64()
+    let mo = mold(TRUCK)
+    let (x, y, z): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for j in 0..6u64 {
+        for col in 0..3u64 {
+            let a = M_NODES + (base + hull_node(j, col, 1)) * NODE_F
+            let t = M_NODES + (base + roof_node(mo, j, col)) * NODE_F
+            x += m[a + 3] + m[t + 3]
+            y += m[a + 4] + m[t + 4]
+            z += m[a + 5] + m[t + 5]
+        }
+    }
+    (x / 36.0, y / 36.0, z / 36.0)
+}
+
+/// A point of a station (floor or ceiling), `w` from -1 (left) to 1 (right).
+fn in_the_station(m: [f32], base: u64, mo: Mold, j: u64, roof: bool, w: f32) -> (f32, f32, f32) {
+    let side: u64 = if w < 0.0 { 0 } else { 2 }
+    let middle = if roof { roof_node(mo, j, 1) } else { hull_node(j, 1, 1) }
+    let edge = if roof { roof_node(mo, j, side) } else { hull_node(j, side, 1) }
+    let a = M_NODES + (base + middle) * NODE_F
+    let b = M_NODES + (base + edge) * NODE_F
+    let t = std.f32.abs(w)
+    (m[a] + (m[b] - m[a]) * t, m[a + 1] + (m[b + 1] - m[a + 1]) * t, m[a + 2] + (m[b + 2] - m[a + 2]) * t)
+}
+
+/// Takes a point from the box's factory dimensions to the world, through the current nodes.
+pub fn to_world(m: [f32], k: [u32], c: u64, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let base = k[K_CARS + c * CAR_K + 1].to_u64()
+    let mo = mold(TRUCK)
+    let j: u64 = 0
+    while j < 4 && x > mo.x[j + 1] { j += 1 }
+    let t = std.f32.clamp((x - mo.x[j]) / (mo.x[j + 1] - mo.x[j]), 0.0, 1.0)
+    let v = (y - CARGO_Y0) / (CARGO_Y1 - CARGO_Y0)
+    let w = std.f32.clamp(z / CARGO_Z, -1.0, 1.0)
+    let (ax, ay, az) = in_the_station(m, base, mo, j, false, w)
+    let (bx, by, bz) = in_the_station(m, base, mo, j, true, w)
+    let (cx, cy, cz) = in_the_station(m, base, mo, j + 1, false, w)
+    let (dx, dy, dz) = in_the_station(m, base, mo, j + 1, true, w)
+    let px = (ax + (bx - ax) * v) * (1.0 - t) + (cx + (dx - cx) * v) * t
+    let py = (ay + (by - ay) * v) * (1.0 - t) + (cy + (dy - cy) * v) * t
+    let pz = (az + (bz - az) * v) * (1.0 - t) + (cz + (dz - cz) * v) * t
+    // Outside the rear mouth (or beyond the front), goes straight along the box's axis.
+    let leftover = std.f32.min(x - CARGO_X0, 0.0)
+    let f = M_CARGO + c * CARGO_F + B_FRONT
+    (px + m[f] * leftover, py + m[f + 1] * leftover, pz + m[f + 2] * leftover)
+}
+
+/// Origin and axes of the box, from the nodes.
+fn basis(mut m: [f32], k: [u32], c: u64) {
+    let base = k[K_CARS + c * CAR_K + 1].to_u64()
+    let mo = mold(TRUCK)
+    let (ax, ay, az) = in_the_station(m, base, mo, 0, false, 0.0)
+    let (bx, by, bz) = in_the_station(m, base, mo, 5, false, 0.0)
+    let (ux, uy, uz) = in_the_station(m, base, mo, 2, false, 0.0)
+    let (tx, ty, tz) = in_the_station(m, base, mo, 2, true, 0.0)
+    let (fx, fy, fz) = normal(bx - ax, by - ay, bz - az)
+    let (cx, cy, cz) = (tx - ux, ty - uy, tz - uz)
+    let d = cx * fx + cy * fy + cz * fz
+    let (cx2, cy2, cz2) = normal(cx - fx * d, cy - fy * d, cz - fz * d)
+    let b = M_CARGO + c * CARGO_F
+    m[b + B_ORIGIN] = ax
+    m[b + B_ORIGIN + 1] = ay
+    m[b + B_ORIGIN + 2] = az
+    m[b + B_FRONT] = fx
+    m[b + B_FRONT + 1] = fy
+    m[b + B_FRONT + 2] = fz
+    m[b + B_UP] = cx2
+    m[b + B_UP + 1] = cy2
+    m[b + B_UP + 2] = cz2
+}
+
+fn normal(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let d = std.f32.sqrt(x * x + y * y + z * z)
+    if d < 0.0001 { return (1.0, 0.0, 0.0) }
+    (x / d, y / d, z / d)
+}
+
+/// From the world to the box's axes: (along, up, to the right).
+fn to_box(m: [f32], b: u64, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let (fx, fy, fz) = (m[b + B_FRONT], m[b + B_FRONT + 1], m[b + B_FRONT + 2])
+    let (cx, cy, cz) = (m[b + B_UP], m[b + B_UP + 1], m[b + B_UP + 2])
+    let (lx, ly, lz) = (fy * cz - fz * cy, fz * cx - fx * cz, fx * cy - fy * cx)
+    (x * fx + y * fy + z * fz, x * cx + y * cy + z * cz, x * lx + y * ly + z * lz)
+}
+
+fn from_box(m: [f32], b: u64, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let (fx, fy, fz) = (m[b + B_FRONT], m[b + B_FRONT + 1], m[b + B_FRONT + 2])
+    let (cx, cy, cz) = (m[b + B_UP], m[b + B_UP + 1], m[b + B_UP + 2])
+    let (lx, ly, lz) = (fy * cz - fz * cy, fz * cx - fx * cz, fx * cy - fy * cx)
+    (fx * x + cx * y + lx * z, fy * x + cy * y + ly * z, fz * x + cz * y + lz * z)
+}
+
+/// Does side `l` (0 left, 1 right) let a crate through?
+pub fn door_open(m: [f32], c: u64, l: u64) -> bool {
+    let b = M_CARGO + c * CARGO_F
+    m[b + B_TORN_OFF].to_u32() & (1u32 << l.to_u32()) != 0 || m[b + B_ANGLE + l] >= DOOR_PASS_BY
+}
+
+fn loose_latch(mut m: [f32], c: u64) {
+    let b = M_CARGO + c * CARGO_F
+    if m[b + B_LATCH] != 0.0 { return }
+    m[b + B_LATCH] = 1.0
+    // The latch snaps under load: the leaves go out with a jolt.
+    m[b + B_TURN] = 2.5
+    m[b + B_TURN + 1] = 2.1
+}
+
+/// Tears off the door on side `l`: from then on it flies on its own.
+fn tear_off_door(mut m: [f32], k: [u32], c: u64, l: u64, force: f32) {
+    let b = M_CARGO + c * CARGO_F
+    let bit = 1u32 << l.to_u32()
+    let has = m[b + B_TORN_OFF].to_u32()
+    if has & bit != 0 { return }
+    loose_latch(mut m, c)
+    m[b + B_TORN_OFF] = (has | bit).to_f32()
+    let z: f32 = if l == 0 { -0.6 } else { 0.6 }
+    let (x, y, zz) = to_world(m, k, c, CARGO_X0 - 0.05, (CARGO_Y0 + CARGO_Y1) * 0.5, z)
+    let (dx, dy, dz) = from_box(m, b, -force, force * 0.45, z * force * 0.5)
+    let p = b + B_LOOSE + l * 8
+    m[p] = x
+    m[p + 1] = y
+    m[p + 2] = zz
+    m[p + 3] = m[b + B_VEL] + dx
+    m[p + 4] = m[b + B_VEL + 1] + dy
+    m[p + 5] = m[b + B_VEL + 2] + dz
+    m[p + 6] = 0.0
+    m[p + 7] = z * 9.0
+}
+
+/// The truck's own explosion: the doors fly off and the cargo is spat out of the rear mouth.
+pub fn cargo_explode(mut m: [f32], k: [u32], c: u64) {
+    let b = M_CARGO + c * CARGO_F
+    if m[b + B_ACTIVE] == 0.0 { return }
+    basis(mut m, k, c)
+    tear_off_door(mut m, k, c, 0, 9.0)
+    tear_off_door(mut m, k, c, 1, 9.0)
+    for i in 0..BOXES_IN_CARGO {
+        let p = b + B_BOXES + i * 9
+        // The rear ones leave first and faster, so they do not jam each other.
+        m[p + 3] = -18.0 + (i / 4).to_f32() * 2.0 + (i % 2).to_f32()
+        m[p + 4] = 3.0 + (i % 3).to_f32()
+        m[p + 5] += luck((c * 17 + i).to_u32()) * 1.2
+    }
+}
+
+/// How much the rear mouth's frame got bent (fraction of the factory length).
+fn crooked_behind(m: [f32], k: [u32], c: u64) -> f32 {
+    let base = k[K_CARS + c * CAR_K + 1].to_u64()
+    let mo = mold(TRUCK)
+    let corners: [u64; 4] = [hull_node(0, 0, 1), hull_node(0, 2, 1), roof_node(mo, 0, 2), roof_node(mo, 0, 0)]
+    let worst: f32 = 0.0
+    for a in 0..4u64 {
+        for d in a + 1..4u64 {
+            let p = M_NODES + (base + corners[a]) * NODE_F
+            let q = M_NODES + (base + corners[d]) * NODE_F
+            let (x, y, z) = (m[q] - m[p], m[q + 1] - m[p + 1], m[q + 2] - m[p + 2])
+            let (u, v, w) = (m[q + 9] - m[p + 9], m[q + 10] - m[p + 10], m[q + 11] - m[p + 11])
+            let now = std.f32.sqrt(x * x + y * y + z * z)
+            let before = std.f32.sqrt(u * u + v * v + w * w)
+            worst = std.f32.max(worst, std.f32.abs(now - before) / before)
+        }
+    }
+    worst
+}
+
+/// One frame of the box of truck `c`: latch, doors, cargo and who leaves through where.
+pub fn cargo(mut m: [f32], mut k: [u32], c: u64, force: f32, dt: f32) {
+    let b = M_CARGO + c * CARGO_F
+    if m[b + B_ACTIVE] == 0.0 { return }
+    basis(mut m, k, c)
+
+    // What breaks the latch: a strong hit from behind, a bent frame, a rollover.
+    let crooked = crooked_behind(m, k, c)
+    let f = M_CARS + c * CAR_F
+    let in_the_rear = false
+    if force > 8.0 {
+        let (dx, dy, dz) = (m[f + 21] - m[b + B_ORIGIN], m[f + 22] - m[b + B_ORIGIN + 1], m[f + 23] - m[b + B_ORIGIN + 2])
+        let (ax, _, _) = to_box(m, b, dx, dy, dz)
+        in_the_rear = ax < 1.4
+    }
+    let tipped_over = m[b + B_UP + 1] < 0.6 && force > 9.0
+    if crooked > 0.07 || tipped_over || in_the_rear && force > 10.0 { loose_latch(mut m, c) }
+    if crooked > 0.22 || in_the_rear && force > 22.0 {
+        tear_off_door(mut m, k, c, 0, 5.0)
+        tear_off_door(mut m, k, c, 1, 5.0)
+    }
+
+    // How much the box changed velocity since the previous frame: the inertia of whatever is loose.
+    let (vx, vy, vz) = cargo_velocity(m, k, c)
+    let (ex, ey, ez) = to_box(m, b, vx - m[b + B_VEL], vy - m[b + B_VEL + 1], vz - m[b + B_VEL + 2])
+    m[b + B_VEL] = vx
+    m[b + B_VEL + 1] = vy
+    m[b + B_VEL + 2] = vz
+    let (gx, gy, gz) = to_box(m, b, 0.0, -m[G_GRAVITY], 0.0)
+    for i in 0..BOXES_IN_CARGO {
+        let p = b + B_BOXES + i * 9
+        m[p + 3] -= ex
+        m[p + 4] -= ey
+        m[p + 5] -= ez
+    }
+
+    let parts: u32 = 1 + (dt / 0.004).to_u32()
+    let h = dt / parts.to_f32()
+    for l in 0..2u64 { door(mut m, c, l, ex, ez, gx, gz, dt) }
+    for _ in 0..parts {
+        loads(mut m, c, gx, gy, gz, h)
+        exits(mut m, mut k, c)
+    }
+    place(mut m, k, c)
+    doors_loose(mut m, c, dt)
+}
+
+/// The leaf turns on its hinge: the box's jolt and gravity push its middle.
+fn door(mut m: [f32], c: u64, l: u64, ex: f32, ez: f32, gx: f32, gz: f32, dt: f32) {
+    let b = M_CARGO + c * CARGO_F
+    if m[b + B_LATCH] == 0.0 || m[b + B_TORN_OFF].to_u32() & (1u32 << l.to_u32()) != 0 { return }
+    let a = m[b + B_ANGLE + l]
+    let (s, co) = std.f32.sin_cos(a)
+    // Direction the middle of the leaf moves when it opens.
+    let tx = -co
+    let tz = if l == 0 { -s } else { s }
+    let turn = m[b + B_TURN + l] + ((gx * tx + gz * tz) * dt - (ex * tx + ez * tz)) * 1.6
+    turn *= 1.0 - std.f32.min(dt * 1.1, 0.5)
+    turn = std.f32.clamp(turn, -14.0, 14.0)
+    a += turn * dt
+    if a < 0.0 {
+        a = 0.0
+        turn *= -0.25
+    }
+    if a > DOOR_MAX {
+        a = DOOR_MAX
+        turn *= -0.3
+    }
+    m[b + B_ANGLE + l] = a
+    m[b + B_TURN + l] = turn
+}
+
+/// Moves the crates inside the box: floor, ceiling, walls, doors and each other.
+fn loads(mut m: [f32], c: u64, gx: f32, gy: f32, gz: f32, h: f32) {
+    let b = M_CARGO + c * CARGO_F
+    let inside = m[b + B_INSIDE].to_u32()
+    for i in 0..BOXES_IN_CARGO {
+        if inside & (1u32 << i.to_u32()) == 0 { continue }
+        let p = b + B_BOXES + i * 9
+        m[p + 3] += gx * h
+        m[p + 4] += gy * h
+        m[p + 5] += gz * h
+        m[p] += m[p + 3] * h
+        m[p + 1] += m[p + 4] * h
+        m[p + 2] += m[p + 5] * h
+    }
+    // A crate does not enter another: separates along the axis of least overlap.
+    for i in 0..BOXES_IN_CARGO {
+        if inside & (1u32 << i.to_u32()) == 0 { continue }
+        for j in i + 1..BOXES_IN_CARGO {
+            if inside & (1u32 << j.to_u32()) == 0 { continue }
+            let p = b + B_BOXES + i * 9
+            let q = b + B_BOXES + j * 9
+            let sx = HALF_BOX * 2.0 - std.f32.abs(m[q] - m[p])
+            let sy = HALF_BOX * 2.0 - std.f32.abs(m[q + 1] - m[p + 1])
+            let sz = HALF_BOX * 2.0 - std.f32.abs(m[q + 2] - m[p + 2])
+            if sx <= 0.0 || sy <= 0.0 || sz <= 0.0 { continue }
+            let axis: u64 = 0
+            let smallest = sx
+            if sy < smallest {
+                axis = 1
+                smallest = sy
+            }
+            if sz < smallest {
+                axis = 2
+                smallest = sz
+            }
+            let signal: f32 = if m[q + axis] >= m[p + axis] { 1.0 } else { -1.0 }
+            m[p + axis] -= signal * smallest * 0.5
+            m[q + axis] += signal * smallest * 0.5
+            let rel = (m[q + 3 + axis] - m[p + 3 + axis]) * signal
+            if rel < 0.0 {
+                m[p + 3 + axis] += signal * rel * 0.55
+                m[q + 3 + axis] -= signal * rel * 0.55
+            }
+        }
+    }
+    for i in 0..BOXES_IN_CARGO {
+        if inside & (1u32 << i.to_u32()) == 0 { continue }
+        let p = b + B_BOXES + i * 9
+        let z = m[p + 2]
+        let biquad = if z < -0.25 { door_open(m, c, 0) }
+            else if z > 0.25 { door_open(m, c, 1) }
+            else { door_open(m, c, 0) && door_open(m, c, 1) }
+        if !biquad && m[p] < CARGO_X0 + HALF_BOX {
+            // Hit the door. With force, the latch gives way; loose, the leaf takes the push.
+            if m[p + 3] < -6.0 { loose_latch(mut m, c) }
+            m[p] = CARGO_X0 + HALF_BOX
+            if m[b + B_LATCH] != 0.0 && m[p + 3] < -0.5 {
+                // Loose latch: the leaf yields to the weight, and the crate keeps leaning on it.
+                let l: u64 = if z < 0.0 { 0 } else { 1 }
+                m[b + B_TURN + l] = std.f32.max(m[b + B_TURN + l], -m[p + 3] * 0.9)
+                m[p + 3] *= 0.99
+            } else {
+                m[p + 3] *= -0.2
+            }
+        }
+        if m[p] > CARGO_X1 - HALF_BOX {
+            m[p] = CARGO_X1 - HALF_BOX
+            if m[p + 3] > 0.0 { m[p + 3] *= -0.2 }
+        }
+        // Halfway out through the door, the crate no longer touches the walls.
+        if m[p + 1] < CARGO_Y0 + HALF_BOX {
+            m[p + 1] = CARGO_Y0 + HALF_BOX
+            if m[p + 4] < 0.0 {
+                // Floor friction: slows the sliding.
+                let v = std.f32.sqrt(m[p + 3] * m[p + 3] + m[p + 5] * m[p + 5])
+                if v > 0.0001 {
+                    let stay = std.f32.max(v - (h * 4.5 - m[p + 4] * 0.3), 0.0) / v
+                    m[p + 3] *= stay
+                    m[p + 5] *= stay
+                }
+                m[p + 4] *= -0.15
+            }
+        }
+        if m[p + 1] > CARGO_Y1 - HALF_BOX {
+            m[p + 1] = CARGO_Y1 - HALF_BOX
+            if m[p + 4] > 0.0 { m[p + 4] *= -0.2 }
+        }
+        let side = CARGO_Z - HALF_BOX
+        if std.f32.abs(m[p + 2]) > side {
+            m[p + 2] = std.f32.clamp(m[p + 2], -side, side)
+            m[p + 5] *= -0.2
+        }
+    }
+}
+
+/// Whatever is completely past the rear mouth becomes a loose crate in the world.
+fn exits(mut m: [f32], mut k: [u32], c: u64) {
+    let b = M_CARGO + c * CARGO_F
+    for i in 0..BOXES_IN_CARGO {
+        let inside = m[b + B_INSIDE].to_u32()
+        if inside & (1u32 << i.to_u32()) == 0 { continue }
+        let p = b + B_BOXES + i * 9
+        if m[p] > CARGO_X0 - HALF_BOX { continue }
+        let (x, y, z) = to_world(m, k, c, m[p], m[p + 1], m[p + 2])
+        let (vx, vy, vz) = from_box(m, b, m[p + 3], m[p + 4], m[p + 5])
+        let n = box(mut m, mut k, x, std.f32.max(y - HALF_BOX, 0.05), z, m[b + B_VEL] + vx, m[b + B_VEL + 1] + vy, m[b + B_VEL + 2] + vz)
+        if n == 255 {
+            // No room in the world: the crate stays on the sill.
+            m[p] = CARGO_X0 - HALF_BOX + 0.01
+            m[p + 3] = 0.0
+            continue
+        }
+        m[b + B_INSIDE] = (inside - (1u32 << i.to_u32())).to_f32()
+        event(mut m, mut k, EV_LOAD, x, y, z, n.to_f32(), 1.0, c.to_f32(), 0.0)
+    }
+}
+
+/// Where each crate and each hinge are in the world, for whoever draws.
+fn place(mut m: [f32], k: [u32], c: u64) {
+    let b = M_CARGO + c * CARGO_F
+    for i in 0..BOXES_IN_CARGO {
+        let p = b + B_BOXES + i * 9
+        let (x, y, z) = to_world(m, k, c, m[p], m[p + 1], m[p + 2])
+        m[p + 6] = x
+        m[p + 7] = y
+        m[p + 8] = z
+    }
+    for l in 0..2u64 {
+        let z: f32 = if l == 0 { -CARGO_Z } else { CARGO_Z }
+        let (x, y, zz) = to_world(m, k, c, CARGO_X0 - 0.03, CARGO_Y0 + 0.05, z)
+        m[b + B_HINGE + l * 3] = x
+        m[b + B_HINGE + l * 3 + 1] = y
+        m[b + B_HINGE + l * 3 + 2] = zz
+    }
+}
+
+fn doors_loose(mut m: [f32], c: u64, dt: f32) {
+    let b = M_CARGO + c * CARGO_F
+    for l in 0..2u64 {
+        if m[b + B_TORN_OFF].to_u32() & (1u32 << l.to_u32()) == 0 { continue }
+        let p = b + B_LOOSE + l * 8
+        m[p + 4] -= m[G_GRAVITY] * dt
+        m[p] += m[p + 3] * dt
+        m[p + 1] += m[p + 4] * dt
+        m[p + 2] += m[p + 5] * dt
+        m[p + 6] += m[p + 7] * dt
+        if m[p + 1] < 0.08 {
+            // On the ground: bounces little, drags and lies down.
+            m[p + 1] = 0.08
+            m[p + 4] = std.f32.abs(m[p + 4]) * 0.2
+            m[p + 3] *= 0.9
+            m[p + 5] *= 0.9
+            m[p + 7] *= 0.85
+        }
+    }
+}

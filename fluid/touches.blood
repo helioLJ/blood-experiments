@@ -1,0 +1,328 @@
+/// The hands: mouse and finger tools, explosions and the sources a person plants.
+namespace fluid
+
+pub const INK: u32 = 0
+pub const WIND: u32 = 1
+pub const CLOCKWISE: u32 = 2
+pub const COUNTERCLOCKWISE: u32 = 3
+pub const IMA: u32 = 4
+pub const REPULSOR: u32 = 5
+pub const FIRE: u32 = 6
+pub const ICE: u32 = 7
+pub const WALL_AT: u32 = 8
+pub const ERASE: u32 = 9
+pub const WATER_F: u32 = 10
+pub const OIL: u32 = 11
+
+pub const SOURCE_EMITTER: f32 = 1.0
+pub const SOURCE_FAN: f32 = 2.0
+pub const SOURCE_SPARSE: f32 = 3.0
+pub const SOURCE_WHIRL: f32 = 4.0
+pub const SOURCE_FLAME: f32 = 5.0
+pub const MAX_SOURCES: u64 = 32
+pub const PER_SOURCE: u64 = 8    // kind, x, y, angle, r, g, b, force
+
+/// Adds to (or removes from) the wall a capsule of radius `r` between (x0, y0) and (x1, y1).
+pub fn capsule(mut c: [f32], x0: f32, y0: f32, x1: f32, y1: f32, r: f32, sum: bool) {
+    let g = grid(c)
+    let (free, dist) = (field(g, F_FREE), field(g, F_DIST))
+    let (vx, vy) = (x1 - x0, y1 - y0)
+    let l2 = vx * vx + vy * vy + 0.0001
+    let slack = r + 4.0
+    let ax = box(g, x0, y0, slack)
+    let bx = box(g, x1, y1, slack)
+    for j in std.num.min<u64>(ax.y0, bx.y0)..std.num.max<u64>(ax.y1, bx.y1) {
+        for k in std.num.min<u64>(ax.x0, bx.x0)..std.num.max<u64>(ax.x1, bx.x1) {
+            let i = j * g.w + k
+            let (px, py) = (k.to_f32() - x0, j.to_f32() - y0)
+            let t = limit((px * vx + py * vy) / l2, 0.0, 1.0)
+            let (dx, dy) = (px - vx * t, py - vy * t)
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            c[dist + i] = if sum { std.f32.min(c[dist + i], d - r) } else { std.f32.max(c[dist + i], std.f32.min(r - d, 100.0)) }
+            c[free + i] = if c[dist + i] > 0.0 { 1.0 } else { 0.0 }
+        }
+    }
+}
+
+/// Visits the cells in a disc around (x, y). `dx`, `dy` is the field's position inside the cell.
+/// Returns the bounds of the box for the caller to walk.
+@derive(Copy)
+struct Box { x0: u64, x1: u64, y0: u64, y1: u64 }
+
+fn box(g: Grid, x: f32, y: f32, r: f32) -> Box {
+    let (mx, my) = ((g.w - 1).to_f32(), (g.h - 1).to_f32())
+    Box {
+        x0: std.f32.max(1.0, std.f32.min(x - r, mx)).to_u64()
+        x1: std.f32.max(1.0, std.f32.min(x + r + 2.0, mx)).to_u64()
+        y0: std.f32.max(1.0, std.f32.min(y - r, my)).to_u64()
+        y1: std.f32.max(1.0, std.f32.min(y + r + 2.0, my)).to_u64()
+    }
+}
+
+/// Soft weight: 1 at the center, 0 at the rim of the brush.
+@inline
+fn weight(dx: f32, dy: f32, r: f32) -> f32 {
+    let q = 1.0 - (dx * dx + dy * dy) / (r * r)
+    if q > 0.0 { q * q } else { 0.0 }
+}
+
+@inline
+fn finite(x: f32, clamp_to: f32) -> f32 { if x >= -clamp_to && x <= clamp_to { x } else { 0.0 } }
+
+/// One stamp of a tool at (x, y), with motion (mx, my) and force `q`.
+fn stamp(mut c: [f32], tool: u32, x: f32, y: f32, mx: f32, my: f32, radius: f32, cr: f32, cg: f32, cb: f32, q: f32, turn: f32) {
+    let g = grid(c)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let free = field(g, F_FREE)
+    let source = field(g, F_SOURCE)
+    let d = ink(g)
+    let r = if tool == WIND || tool == CLOCKWISE || tool == COUNTERCLOCKWISE { radius * 1.9 } else if tool == IMA || tool == REPULSOR { radius * 2.2 } else { radius }
+    let cx = box(g, x, y, r)
+    for j in cx.y0..cx.y1 {
+        for k in cx.x0..cx.x1 {
+            let i = j * g.w + k
+            let (px, py) = (k.to_f32(), j.to_f32())
+            // Velocity: each component measures the distance from its own face.
+            let wu = weight(px - 0.5 - x, py - y, r)
+            let wv = weight(px - x, py - 0.5 - y, r)
+            let w = weight(px - x, py - y, r)
+            if tool == INK {
+                c[u + i] += (mx * 0.55 - c[u + i] * 0.08) * wu * q
+                c[v + i] += (my * 0.55 - c[v + i] * 0.08) * wv * q
+                if c[free + i] != 0.0 {
+                    let a = d + i * 4
+                    let t = std.f32.min(w * q * 0.8, 1.0)
+                    c[a] += (cr * 2.1 - c[a]) * t
+                    c[a + 1] += (cg * 2.1 - c[a + 1]) * t
+                    c[a + 2] += (cb * 2.1 - c[a + 2]) * t
+                }
+            } else if tool == WIND {
+                c[u + i] += mx * wu * q * 0.9
+                c[v + i] += my * wv * q * 0.9
+            } else if tool == CLOCKWISE || tool == COUNTERCLOCKWISE {
+                let s = if tool == CLOCKWISE { turn } else { -turn }
+                let k1 = s * q * 2.2 / r
+                c[u + i] += -(py - y) * k1 * wu
+                c[v + i] += (px - 0.5 - x + 0.5) * k1 * wv
+                if c[free + i] != 0.0 {
+                    let a = d + i * 4
+                    let t = w * q * 0.012
+                    c[a] += cr * t
+                    c[a + 1] += cg * t
+                    c[a + 2] += cb * t
+                }
+            } else if tool == IMA || tool == REPULSOR {
+                // Pulling and pushing means creating or destroying volume: the projection respects the source.
+                let s: f32 = if tool == IMA { -0.11 } else { 0.11 }
+                c[source + i] += s * w * q
+                c[u + i] += mx * wu * q * 0.25
+                c[v + i] += my * wv * q * 0.25
+                if tool == IMA && c[free + i] != 0.0 {
+                    let a = d + i * 4
+                    let t = weight(px - x, py - y, r * 0.3) * q * 0.03
+                    c[a] += cr * t
+                    c[a + 1] += cg * t
+                    c[a + 2] += cb * t
+                }
+            } else if tool == FIRE {
+                if c[free + i] == 0.0 { continue }
+                let a = d + i * 4
+                let t = w * q
+                let shake = std.f32.sin(px * 0.9 + py * 0.7 + c[H_FRAME] * 0.8)
+                c[a + 3] = std.f32.min(c[a + 3] + t * 0.85, 3.0)
+                c[v + i] += my * wv * q * 0.35 - t * 0.35
+                c[u + i] += mx * wu * q * 0.35 + shake * t * 0.12
+                if t > 0.01 { c[H_MATTER] = 1.0 }
+            } else if tool == ICE || tool == WATER_F || tool == OIL {
+                if c[free + i] == 0.0 { continue }
+                let t = w * q
+                if t <= 0.01 { continue }
+                let channel: u64 = if tool == ICE { 0 } else if tool == WATER_F { 1 } else { 2 }
+                let m = matter(g) + i * 4 + channel
+                c[m] = std.f32.min(c[m] + t * 0.45, 2.2)
+                c[u + i] += mx * wu * q * 0.14
+                c[v + i] += my * wv * q * 0.14
+                if tool == WATER_F { c[v + i] += t * 0.3 }
+                c[H_MATTER] = 1.0
+            } else if tool == ERASE {
+                if w > 0.02 {
+                    let a = d + i * 4
+                    let stay = 1.0 - std.f32.min(w * q * 1.6, 1.0)
+                    for n in 0..4u64 {
+                        c[a + n] *= stay
+                        c[matter(g) + i * 4 + n] *= stay
+                    }
+                    c[u + i] *= stay
+                    c[v + i] *= stay
+                }
+            }
+        }
+    }
+}
+
+/// Applies a tool along the stroke (x0, y0) -> (x1, y1), in grid cells.
+/// With the mirror on, the stroke repeats on the other side.
+@export("fluid_play")
+pub fn fluid_play(mut c: [f32], tool: u32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, r: f32, g: f32, b: f32) {
+    apply(mut c, tool, x0, y0, x1, y1, radius, r, g, b)
+}
+
+pub fn apply(mut c: [f32], tool: u32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, r: f32, g: f32, b: f32) {
+    if !ready(c) { return }
+    let gr = grid(c)
+    let (lw, lh) = ((gr.w - 1).to_f32(), (gr.h - 1).to_f32())
+    let (ax, ay) = (limit(finite(x0, 1000000.0), 0.0, lw), limit(finite(y0, 1000000.0), 0.0, lh))
+    let (bx, by) = (limit(finite(x1, 1000000.0), 0.0, lw), limit(finite(y1, 1000000.0), 0.0, lh))
+    let rr = limit(finite(radius, 1000000.0), 2.0, lh * 0.3)
+    let mx = limit(bx - ax, -VMAX, VMAX)
+    let my = limit(by - ay, -VMAX, VMAX)
+    let comp = std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+    let steps = std.num.min<u64>((comp / (rr * 0.45)).to_u64() + 1, 24)
+    for n in 1..=steps {
+        let t = n.to_f32() / steps.to_f32()
+        let (x, y) = (ax + (bx - ax) * t, ay + (by - ay) * t)
+        let q = if tool == WIND { 1.0 / steps.to_f32() + 0.15 } else { 1.0 }
+        stamp(mut c, tool, x, y, mx, my, rr, r, g, b, q, 1.0)
+        if c[H_MIRROR] != 0.0 {
+            stamp(mut c, tool, lw - x, y, -mx, my, rr, r, g, b, q, -1.0)
+        }
+    }
+    if tool == WALL_AT || tool == ERASE {
+        // Walls are exact capsules, stored as distance: they come out smooth at any zoom.
+        let esp = if tool == WALL_AT { std.f32.max(rr * 0.42, 2.4) } else { rr * 0.95 }
+        capsule(mut c, ax, ay, bx, by, esp, tool == WALL_AT)
+        if c[H_MIRROR] != 0.0 { capsule(mut c, lw - ax, ay, lw - bx, by, esp, tool == WALL_AT) }
+        rebuild_walls(mut c)
+    }
+}
+
+/// Registers an explosion: a wave that opens up pushing everything (double click).
+@export("fluid_explode")
+pub fn fluid_explode(mut c: [f32], x: f32, y: f32, force: f32, r: f32, g: f32, b: f32) {
+    explosion(mut c, x, y, force, r, g, b)
+}
+
+pub fn explosion(mut c: [f32], x: f32, y: f32, force: f32, r: f32, g: f32, b: f32) {
+    if c.len < HEADER { return }
+    let target: u64 = 0
+    let old: f32 = -1.0
+    for s in 0..8u64 {
+        let base = H_WAVES + s * 8
+        let age = if c[base + 3] == 0.0 { 1000.0 } else { c[base + 2] }
+        if age > old {
+            old = age
+            target = base
+        }
+    }
+    c[target] = finite(x, 1000000.0)
+    c[target + 1] = finite(y, 1000000.0)
+    c[target + 2] = 0.0
+    c[target + 3] = limit(finite(force, 100.0), 0.1, 4.0)
+    c[target + 4] = r
+    c[target + 5] = g
+    c[target + 6] = b
+}
+
+/// Advances the waves: the front is a ring that creates volume (and therefore pushes outward).
+pub fn waves(mut c: [f32]) {
+    let g = grid(c)
+    let scale = g.h.to_f32() / 256.0
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let free = field(g, F_FREE)
+    let source = field(g, F_SOURCE)
+    let d = ink(g)
+    for s in 0..8u64 {
+        let base = H_WAVES + s * 8
+        let force = c[base + 3]
+        if force == 0.0 { continue }
+        let (x, y, age) = (c[base], c[base + 1], c[base + 2])
+        let radius = (4.0 + age * 3.4) * scale
+        let width = 7.0 * scale
+        let faded = 1.0 - age / 22.0
+        let cx = box(g, x, y, radius + width)
+        for j in cx.y0..cx.y1 {
+            for k in cx.x0..cx.x1 {
+                let i = j * g.w + k
+                let (dx, dy) = (k.to_f32() - x, j.to_f32() - y)
+                let dist = std.f32.sqrt(dx * dx + dy * dy) + 0.001
+                let q = 1.0 - std.f32.abs(dist - radius) / width
+                if q <= 0.0 { continue }
+                c[source + i] += force * q * faded * 0.55
+                if age < 4.0 {
+                    // A touch of spin around the ring makes the smoke curl like a mushroom.
+                    let ang = std.f32.atan2(dy, dx)
+                    let turn = std.f32.sin(ang * 7.0) * force * q * 1.3
+                    c[u + i] += -dy / dist * turn + dx / dist * q * force * 1.6
+                    c[v + i] += dx / dist * turn + dy / dist * q * force * 1.6
+                    if c[free + i] != 0.0 {
+                        let a = d + i * 4
+                        // Only tops up to a ceiling: the wave colors without blowing out to white.
+                        let t = q * 0.3
+                        c[a] += std.f32.max(c[base + 4] * 1.5 - c[a], 0.0) * t
+                        c[a + 1] += std.f32.max(c[base + 5] * 1.5 - c[a + 1], 0.0) * t
+                        c[a + 2] += std.f32.max(c[base + 6] * 1.5 - c[a + 2], 0.0) * t
+                        c[a + 3] = std.f32.min(c[a + 3] + q * 0.05, 0.4)
+                    }
+                }
+            }
+        }
+        c[base + 2] = age + 1.0
+        if age + 1.0 >= 22.0 { c[base + 3] = 0.0 }
+    }
+}
+
+/// Makes each planted source act for one frame.
+@export("fluid_sources")
+pub fn fluid_sources(mut c: [f32], f: [f32], t: f32) {
+    if !ready(c) { return }
+    let g = grid(c)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let free = field(g, F_FREE)
+    let source = field(g, F_SOURCE)
+    let d = ink(g)
+    let e = g.h.to_f32() / 256.0
+    for s in 0..std.num.min<u64>(f.len() / PER_SOURCE, MAX_SOURCES) {
+        let b = s * PER_SOURCE
+        let kind = f[b]
+        if kind == 0.0 { continue }
+        let (x, y, ang, force) = (f[b + 1], f[b + 2], f[b + 3], f[b + 7])
+        let r = if kind == SOURCE_WHIRL { 40.0 * e } else if kind == SOURCE_FAN { 15.0 * e } else if kind == SOURCE_SPARSE { 16.0 * e } else { 8.0 * e }
+        let sway = if kind == SOURCE_EMITTER { std.f32.sin(t * 2.3 + s.to_f32()) * 0.28 } else { 0.0 }
+        let (dir_y, dir_x) = std.f32.sin_cos(ang + sway)
+        let cx = box(g, x, y, r)
+        for j in cx.y0..cx.y1 {
+            for k in cx.x0..cx.x1 {
+                let i = j * g.w + k
+                if c[free + i] == 0.0 { continue }
+                let (dx, dy) = (k.to_f32() - x, j.to_f32() - y)
+                let w = weight(dx, dy, r)
+                if w == 0.0 { continue }
+                let a = d + i * 4
+                if kind == SOURCE_EMITTER {
+                    c[u + i] += (dir_y * 3.2 * force - c[u + i]) * w * 0.35
+                    c[v + i] += (dir_x * 3.2 * force - c[v + i]) * w * 0.35
+                    for n in 0..3u64 { c[a + n] += (f[b + 4 + n] * 2.0 - c[a + n]) * w * 0.3 }
+                } else if kind == SOURCE_FAN {
+                    c[u + i] += (dir_y * 5.0 * force - c[u + i]) * w * 0.55
+                    c[v + i] += (dir_x * 5.0 * force - c[v + i]) * w * 0.55
+                } else if kind == SOURCE_SPARSE {
+                    c[source + i] -= w * 0.22 * force
+                    c[u + i] += -dy * w * 0.012
+                    c[v + i] += dx * w * 0.012
+                    let stay = 1.0 - weight(dx, dy, r * 0.45) * 0.25
+                    for n in 0..4u64 { c[a + n] *= stay }
+                } else if kind == SOURCE_WHIRL {
+                    let k1 = force * w * 1.5 / r
+                    c[u + i] += -dy * k1
+                    c[v + i] += dx * k1
+                } else if kind == SOURCE_FLAME {
+                    let tremor = 0.65 + 0.35 * std.f32.sin(t * 11.0 + k.to_f32() * 0.7 + s.to_f32() * 2.0) * std.f32.sin(t * 7.3 + j.to_f32() * 0.5)
+                    c[a + 3] = std.f32.min(c[a + 3] + w * 0.6 * tremor * force, 2.6)
+                    c[u + i] += std.f32.sin(t * 5.0 + j.to_f32() * 0.3 + s.to_f32()) * w * 0.14
+                    c[v + i] -= w * 0.12 * force
+                    c[H_MATTER] = 1.0
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,303 @@
+namespace fluid
+
+const TW: u64 = 66
+const TH: u64 = 50
+
+fn fresh() -> Vec<f32> {
+    let c: Vec<f32> = Vec.filled(total(TW, TH), 0.0)
+    start(mut c.items.slice_mut(0, total(TW, TH)), TW, TH)
+    c
+}
+
+fn leakage(c: [f32]) -> f32 {
+    let g = grid(c)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let free = field(g, F_FREE)
+    let sum: f32 = 0.0
+    for y in 1..g.h - 1 {
+        for x in 1..g.w - 1 {
+            let i = y * g.w + x
+            if c[free + i] == 0.0 { continue }
+            sum += std.f32.abs(c[u + i + 1] - c[u + i] + c[v + i + g.w] - c[v + i])
+        }
+    }
+    sum
+}
+
+fn mass(c: [f32]) -> f32 {
+    let g = grid(c)
+    let d = ink(g)
+    let sum: f32 = 0.0
+    for i in 0..g.n { sum += c[d + i * 4] + c[d + i * 4 + 1] + c[d + i * 4 + 2] }
+    sum
+}
+
+fn all_finite(c: [f32]) -> bool {
+    for i in HEADER..c.len() { if !std.f32.is_finite(c[i]) { return false } }
+    true
+}
+
+fn punch(mut c: [f32]) {
+    apply(mut c, WIND, 18.0, 25.0, 30.0, 27.0, 5.0, 0.0, 0.0, 0.0)
+    apply(mut c, INK, 40.0, 12.0, 37.0, 20.0, 4.0, 1.0, 0.4, 0.1)
+}
+
+test "projection removes almost all of the leakage" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    punch(mut t)
+    let before = leakage(t)
+    project(mut t)
+    project(mut t)
+    assert before > 1.0
+    assert leakage(t) < before * 0.08
+}
+
+test "projection still works with walls" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    for k in 0..8u64 { apply(mut t, WALL_AT, 33.0, 8.0 + k.to_f32() * 4.0, 33.0, 8.0 + k.to_f32() * 4.0, 6.0, 0.0, 0.0, 0.0) }
+    punch(mut t)
+    let before = leakage(t)
+    project(mut t)
+    project(mut t)
+    assert leakage(t) < before * 0.15
+}
+
+test "nothing goes through a wall" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    // A wall from top to bottom in the middle; ink and strong wind only on the left side.
+    for y in 0..TH { apply(mut t, WALL_AT, 33.0, y.to_f32(), 33.0, y.to_f32(), 6.0, 0.0, 0.0, 0.0) }
+    for _ in 0..60 {
+        apply(mut t, INK, 14.0, 25.0, 26.0, 25.0, 5.0, 1.0, 1.0, 1.0)
+        fluid_step(mut t)
+    }
+    let g = grid(t)
+    let d = ink(g)
+    let (left, right): (f32, f32) = (0.0, 0.0)
+    for y in 0..TH {
+        for x in 0..TW {
+            let q = t[d + (y * TW + x) * 4]
+            if x < 30 { left += q }
+            if x > 36 { right += q }
+        }
+    }
+    assert left > 10.0
+    assert right == 0.0
+}
+
+test "ink has bounded mass" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    for k in 0..80 {
+        apply(mut t, INK, 20.0, 20.0, 24.0, 22.0, 8.0, 3.0, 3.0, 3.0)
+        fluid_step(mut t)
+    }
+    let full = mass(t)
+    assert full <= (TW * TH).to_f32() * 15.0
+    for _ in 0..80 { fluid_step(mut t) }
+    assert mass(t) < full
+}
+
+test "what is still stays still and black" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    fluid_step(mut t)
+    assert mass(t) == 0.0
+    assert leakage(t) == 0.0
+}
+
+test "mirrored stays symmetric" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    t[H_MIRROR] = 1.0
+    for k in 0..24 {
+        let y = 14.0 + k.to_f32()
+        apply(mut t, INK, 14.0, y, 19.0, y + 1.0, 5.0, 1.0, 0.5, 0.2)
+        apply(mut t, CLOCKWISE, 20.0, 30.0, 20.0, 30.0, 5.0, 0.2, 0.2, 0.2)
+        fluid_step(mut t)
+    }
+    let g = grid(t)
+    let d = ink(g)
+    let (worst, sum): (f32, f32) = (0.0, 0.0)
+    for y in 1..TH - 1 {
+        for x in 1..TW - 1 {
+            let a = t[d + (y * TW + x) * 4]
+            let b = t[d + (y * TW + (TW - 1 - x)) * 4]
+            worst = std.f32.max(worst, std.f32.abs(a - b))
+            sum += a
+        }
+    }
+    assert sum > 10.0
+    assert worst < 0.001
+}
+
+test "absurd forces do not explode or turn into NaN" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    let swim = std.f32.NAN
+    let much = std.f32.INFINITY
+    for k in 0..40 {
+        let x = 10.0 + k.to_f32()
+        apply(mut t, WIND, -100000000.0, x, 100000000.0, x * 0.5, 100000000.0, 1.0, 1.0, 1.0)
+        apply(mut t, REPULSOR, swim, swim, much, x, swim, 1.0, 1.0, 1.0)
+        apply(mut t, FIRE, x, 25.0, x, 25.0, 6.0, 1.0, 1.0, 1.0)
+        fluid_explode(mut t, x, 25.0, 1000000.0, 1.0, 1.0, 1.0)
+        fluid_step(mut t)
+    }
+    assert all_finite(t)
+    let g = grid(t)
+    for i in 0..g.n * 2 { assert std.f32.abs(t[field(g, F_U) + i]) <= VMAX + 4.0 }
+}
+
+test "every scene runs without going crazy" {
+    for scene in 0..6u32 {
+        let c = fresh()
+        let t = c.items.slice_mut(0, total(TW, TH))
+        let f: [f32; 256] = [0.0; 256]
+        let n = fluid_scene(mut t, mut f, scene)
+        assert n <= 32
+        for k in 0..60 {
+            fluid_sources(mut t, f, k.to_f32() * 0.016)
+            fluid_animate(mut t, scene, 1, k.to_f32() * 0.016, 1.0, 0.3, 0.1, 0.1, 0.4, 1.0)
+            fluid_step(mut t)
+        }
+        assert all_finite(t)
+    }
+}
+
+test "the drops stay on screen and together" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    let p: Vec<f32> = Vec.filled(200 * PER_DROP, 0.0)
+    let s: Vec<u32> = Vec.filled(2000, 0)
+    let drops = p.items.slice_mut(0, 200 * PER_DROP)
+    let cells = s.items.slice_mut(0, 2000)
+    fluid_drops_start(t, mut drops, 6.0)
+    fluid_drops_splash(mut drops, 33.0, 25.0, 30.0, 40.0)
+    for k in 0..150 { fluid_drops_step(t, mut drops, mut cells, 6.0, if k < 75 { 1.0 } else { 0.0 }) }
+    for i in 0..200u64 {
+        let (x, y) = (drops[i * PER_DROP], drops[i * PER_DROP + 1])
+        assert x >= 3.0 && x <= TW.to_f32() - 4.0
+        assert y >= 3.0 && y <= TH.to_f32() - 4.0
+    }
+}
+
+fn total_of(c: [f32], channel: u64) -> f32 {
+    let g = grid(c)
+    let sum: f32 = 0.0
+    let base = if channel == 4 { ink(g) + 3 } else { matter(g) + channel }
+    for i in 0..g.n { sum += c[base + i * 4] }
+    sum
+}
+
+test "fire with ice becomes steam" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    for _ in 0..6 { apply(mut t, ICE, 33.0, 25.0, 33.0, 25.0, 6.0, 0.0, 0.0, 0.0) }
+    apply(mut t, FIRE, 33.0, 25.0, 33.0, 25.0, 6.0, 0.0, 0.0, 0.0)
+    let heat = total_of(t, 4)
+    let ice = total_of(t, 0)
+    fluid_step(mut t)
+    assert total_of(t, 4) < heat * 0.6
+    assert total_of(t, 0) < ice
+    assert total_of(t, 3) > 5.0
+}
+
+test "water puts out fire" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    apply(mut t, FIRE, 33.0, 25.0, 33.0, 25.0, 6.0, 0.0, 0.0, 0.0)
+    for _ in 0..10 { apply(mut t, WATER_F, 33.0, 24.0, 33.0, 24.0, 8.0, 0.0, 0.0, 0.0) }
+    fluid_step(mut t)
+    fluid_step(mut t)
+    assert total_of(t, 4) < 1.0
+}
+
+test "the flame runs along the flammable ink" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    for _ in 0..4 { apply(mut t, OIL, 10.0, 25.0, 55.0, 25.0, 4.0, 0.0, 0.0, 0.0) }
+    for i in 0..grid(t).n * 2 { t[field(grid(t), F_U) + i] = 0.0 }
+    let oil = total_of(t, 2)
+    apply(mut t, FIRE, 12.0, 25.0, 12.0, 25.0, 4.0, 0.0, 0.0, 0.0)
+    for _ in 0..90 { fluid_step(mut t) }
+    assert total_of(t, 2) < oil * 0.35
+}
+
+test "the toys go with the wind and do not enter the wall" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    for y in 0..TH { apply(mut t, WALL_AT, 40.0, y.to_f32(), 40.0, y.to_f32(), 6.0, 0.0, 0.0, 0.0) }
+    let o: [f32; 16] = [0.0; 16]
+    o[0] = 1.0
+    o[1] = 14.0
+    o[2] = 25.0
+    for _ in 0..200 {
+        apply(mut t, WIND, 6.0, 25.0, 14.0, 25.0, 6.0, 0.0, 0.0, 0.0)
+        fluid_objects(mut t, mut o, 2.0, 2.0)
+        fluid_step(mut t)
+        assert o[1] < 40.0
+    }
+    assert o[1] > 20.0
+}
+
+test "the wall stores signed distance" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    apply(mut t, WALL_AT, 30.0, 25.0, 30.0, 25.0, 12.0, 0.0, 0.0, 0.0)
+    let g = grid(t)
+    let d = field(g, F_DIST)
+    assert t[d + 25 * TW + 30] < -4.0
+    assert std.f32.abs(t[d + 25 * TW + 35]) < 0.5
+    apply(mut t, ERASE, 30.0, 25.0, 30.0, 25.0, 12.0, 0.0, 0.0, 0.0)
+    assert t[d + 25 * TW + 30] > 0.0
+}
+
+test "the bubbles cover the mass without bridging separate parts" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    let drops: [f32; 732] = [0.0; 732]
+    // A disc of 121 drops on the left and one lonely drop far away on the right.
+    for i in 0..121u64 {
+        let (sa, ca) = std.f32.sin_cos(i.to_f32() * 2.399963)
+        let radius = std.f32.sqrt(i.to_f32()) * 1.1
+        drops[i * PER_DROP] = 20.0 + ca * radius
+        drops[i * PER_DROP + 1] = 25.0 + sa * radius
+    }
+    drops[121 * PER_DROP] = 58.0
+    drops[121 * PER_DROP + 1] = 25.0
+    let s: [u32; 1024] = [0; 1024]
+    let e: [f32; 640] = [0.0; 640]
+    assert fluid_drops_spheres(t, drops, mut s, mut e, 5.0) > 2
+    let background: f32 = 0.0
+    let droplet = false
+    for k in 0..80u64 {
+        let b = k * PER_BUBBLE
+        if e[b + 4] == 0.0 { continue }
+        let (ax, bx, radius) = (e[b], e[b + 2], e[b + 4])
+        // Nothing crosses the gap between the mass and the loose drop.
+        assert std.f32.max(ax, bx) + radius < 45.0 || std.f32.min(ax, bx) - radius > 45.0
+        if std.f32.min(ax, bx) > 45.0 { droplet = radius < 2.5 }
+        background = std.f32.max(background, radius)
+    }
+    assert droplet
+    assert background > 6.0
+}
+
+test "the toys float inside the free area even with gravity" {
+    let c = fresh()
+    let t = c.items.slice_mut(0, total(TW, TH))
+    t[H_GRAV] = 0.05
+    let o: [f32; 16] = [0.0; 16]
+    o[0] = 2.0
+    o[1] = 33.0
+    o[2] = 25.0
+    o[4] = 4.0
+    for _ in 0..600 {
+        t[H_FRAME] = t[H_FRAME] + 1.0
+        fluid_objects(mut t, mut o, 8.0, 8.0)
+        assert o[2] >= 8.0 && o[2] <= TH.to_f32() - 9.0
+    }
+}

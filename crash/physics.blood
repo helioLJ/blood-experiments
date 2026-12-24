@@ -1,0 +1,842 @@
+/// The simulation step, with a small fixed interval (the page uses 0.5 ms).
+///
+/// Semi-implicit Euler: first the springs, gravity and contacts change the
+/// velocities; only then do positions move. Every contact is an IMPULSE that removes the
+/// approach velocity, which dissipates energy and never makes the math explode.
+namespace crash
+
+/// Average position and velocity of the bodywork, bounding box and direction of the car.
+pub fn refresh_car(mut m: [f32], k: [u32], c: u64) {
+    let q = K_CARS + c * CAR_K
+    let base = k[q + 1].to_u64()
+    let n = k[q + 10].to_u64()
+    let f = M_CARS + c * CAR_F
+    let mo = mold(k[q])
+    let (ax, ay, az): (f32, f32, f32) = (1.0e9, 1.0e9, 1.0e9)
+    let (bx, by, bz): (f32, f32, f32) = (-1.0e9, -1.0e9, -1.0e9)
+    let (vx, vz): (f32, f32) = (0.0, 0.0)
+    for i in 0..n {
+        let p = M_NODES + (base + i) * NODE_F
+        let (x, y, z) = (m[p], m[p + 1], m[p + 2])
+        ax = std.f32.min(ax, x); ay = std.f32.min(ay, y); az = std.f32.min(az, z)
+        bx = std.f32.max(bx, x); by = std.f32.max(by, y); bz = std.f32.max(bz, z)
+        vx += m[p + 3]; vz += m[p + 5]
+    }
+    m[f] = ax; m[f + 1] = ay; m[f + 2] = az
+    m[f + 3] = bx; m[f + 4] = by; m[f + 5] = bz
+    m[f + 11] = vx / n.to_f32()
+    m[f + 12] = vz / n.to_f32()
+    if k[q] == BOX { return }
+    // Front minus rear, flattened on the ground.
+    let dx: f32 = 0.0
+    let dz: f32 = 0.0
+    for col in 0..3u64 {
+        let a = M_NODES + (base + hull_node(mo.n - 2, col, 0)) * NODE_F
+        let b = M_NODES + (base + hull_node(1, col, 0)) * NODE_F
+        dx += m[a] - m[b]
+        dz += m[a + 2] - m[b + 2]
+    }
+    let l = std.f32.sqrt(dx * dx + dz * dz)
+    if l > 0.05 { m[f + 13] = dx / l; m[f + 14] = dz / l }
+    m[f + 19] = m[f + 11] * m[f + 13] + m[f + 12] * m[f + 14]
+}
+
+/// Springs, damping, permanent dents and rupture.
+fn struts(mut m: [f32], mut k: [u32], h: f32) {
+    let total = k[N_STRUTS].to_u64()
+    for i in 0..total {
+        let q = K_STRUTS + i * STRUT_K
+        let signs = k[q + 2]
+        if signs & BROKEN != 0 { continue }
+        let (a, b) = (k[q].to_u64(), k[q + 1].to_u64())
+        let pa = M_NODES + a * NODE_F
+        let pb = M_NODES + b * NODE_F
+        let dx = m[pb] - m[pa]
+        let dy = m[pb + 1] - m[pa + 1]
+        let dz = m[pb + 2] - m[pa + 2]
+        let l = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if !(l > 0.00001) { continue }
+        let v = M_STRUTS + i * STRUT_F
+        let rest = m[v]
+        let original = m[v + 1]
+        let stiffness = m[v + 2]
+        let stretch = l - rest
+        if signs & PLASTIC != 0 {
+            let limit = m[v + 4] * original
+            if stretch > limit || stretch < -limit {
+                // Yielding: the rest length chases the current length and never goes back.
+                let fresh = std.f32.clamp(if stretch > 0.0 { l - limit } else { l + limit }, original * 0.34, original * 1.5)
+                let changed = std.f32.abs(fresh - rest)
+                if changed > 0.0 {
+                    m[v] = fresh
+                    stretch = l - fresh
+                    let mark = changed / original * 0.55
+                    m[pa + 8] = std.f32.min(m[pa + 8] + mark, 1.5)
+                    m[pb + 8] = std.f32.min(m[pb + 8] + mark, 1.5)
+                    let car = k[K_NODES + a * NODE_K].to_u64()
+                    m[M_CARS + car * CAR_F + 7] += stiffness * limit * changed
+                }
+            }
+            if std.f32.abs(l - original) > m[v + 5] * original {
+                k[q + 2] = signs | BROKEN
+                continue
+            }
+        } else if signs & FIXATION != 0 {
+            if std.f32.abs(stretch) > m[v + 5] {
+                k[q + 2] = signs | BROKEN
+                continue
+            }
+        }
+        let dvx = m[pb + 3] - m[pa + 3]
+        let dvy = m[pb + 4] - m[pa + 4]
+        let dvz = m[pb + 5] - m[pa + 5]
+        let il = 1.0 / l
+        let force = stiffness * stretch + m[v + 3] * (dvx * dx + dvy * dy + dvz * dz) * il
+        // Stop: a strut crushed too far hardens, so the structure does not turn inside out.
+        if l < original * 0.34 && signs & PLASTIC != 0 { force += stiffness * 2.0 * (l - original * 0.34) }
+        let j = force * h * il
+        let already = j * m[pa + 6]
+        let jb = j * m[pb + 6]
+        m[pa + 3] += dx * already; m[pa + 4] += dy * already; m[pa + 5] += dz * already
+        m[pb + 3] -= dx * jb; m[pb + 4] -= dy * jb; m[pb + 5] -= dz * jb
+    }
+}
+
+/// Tire friction: grips hard sideways, rolls freely forward; the engine pushes
+/// and the brake holds. `dv` is how much the ground had to hold the node (the load on the wheel).
+fn tire(mut m: [f32], k: [u32], node: u64, car: u64, wheel: u32, dv: f32) {
+    let p = M_NODES + node * NODE_F
+    let q = K_CARS + car * CAR_K
+    let f = M_CARS + car * CAR_F
+    let (vx, vz) = (m[p + 3], m[p + 5])
+    let let_go = k[q + 9] & (1u32 << (6 + wheel)) != 0
+    if let_go {
+        let v = std.f32.sqrt(vx * vx + vz * vz)
+        if v > 0.001 {
+            let cut = std.f32.min(v, dv * 0.04) / v
+            m[p + 3] -= vx * cut; m[p + 5] -= vz * cut
+        }
+        return
+    }
+    let fx = m[f + 13]
+    let fz = m[f + 14]
+    if wheel < 2 {
+        let (s, c) = std.f32.sin_cos(m[f + 10])
+        let (gx, gz) = (fx * c - fz * s, fz * c + fx * s)
+        fx = gx; fz = gz
+    }
+    let front = vx * fx + vz * fz
+    let side = vz * fx - vx * fz
+    // Without an engine the car slides and spins more before the tire holds.
+    let grab: f32 = if k[q + 13] == 1 { 1.15 } else { 0.85 }
+    let dl = std.f32.clamp(-side, -dv * grab, dv * grab)
+    let dlong: f32 = 0.0
+    if k[q + 13] == 1 {
+        let target = if m[f + 24] > 0.0 { -6.0 } else { m[f + 6] }
+        dlong = std.f32.clamp(target - front, -dv * 0.8, dv * 0.8)
+    }
+    else if k[q + 13] == 2 { dlong = std.f32.clamp(-front, -dv * 0.9, dv * 0.9) }
+    else if m[f + 7] > 4000.0 { dlong = std.f32.clamp(-front, -dv * 0.55, dv * 0.55) }
+    else { dlong = std.f32.clamp(-front, -dv * 0.03, dv * 0.03) }
+    m[p + 3] += fx * dlong - fz * dl
+    m[p + 5] += fz * dlong + fx * dl
+}
+
+/// Keeps the frame's strongest hit on each car: it becomes sparks, glass and sound.
+fn bang(mut m: [f32], car: u64, v: f32, x: f32, y: f32, z: f32) {
+    let f = M_CARS + car * CAR_F
+    if v > m[f + 20] { m[f + 20] = v; m[f + 21] = x; m[f + 22] = y; m[f + 23] = z }
+}
+
+/// Contact with a still surface of normal (nx, ny, nz), sunk by `depth`.
+fn support(mut m: [f32], k: [u32], node: u64, nx: f32, ny: f32, nz: f32, depth: f32) {
+    let p = M_NODES + node * NODE_F
+    let vn = m[p + 3] * nx + m[p + 4] * ny + m[p + 5] * nz
+    let target = std.f32.min(depth * 22.0, 1.0)
+    if vn >= target { return }
+    if vn < -3.0 { bang(mut m, k[K_NODES + node * NODE_K].to_u64(), -vn, m[p], m[p + 1], m[p + 2]) }
+    let dv = target - vn
+    m[p + 3] += nx * dv; m[p + 4] += ny * dv; m[p + 5] += nz * dv
+    let q = K_NODES + node * NODE_K
+    if k[q + 1] == 1 && ny > 0.7 {
+        tire(mut m, k, node, k[q].to_u64(), k[q + 2], dv)
+        return
+    }
+    let un = m[p + 3] * nx + m[p + 4] * ny + m[p + 5] * nz
+    let (tx, ty, tz) = (m[p + 3] - nx * un, m[p + 4] - ny * un, m[p + 5] - nz * un)
+    let t = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+    if t > 0.0001 {
+        let cut = std.f32.min(t, dv * 0.6) / t
+        m[p + 3] -= tx * cut; m[p + 4] -= ty * cut; m[p + 5] -= tz * cut
+    }
+}
+
+fn ground_e_blocks(mut m: [f32], k: [u32]) {
+    let nodes = k[N_NODES].to_u64()
+    let blocks = k[N_BLOCKS].to_u64()
+    let ground = m[G_GROUND] > 0.5
+    for i in 0..nodes {
+        let p = M_NODES + i * NODE_F
+        let r = m[p + 7]
+        if ground && m[p + 1] < r { support(mut m, k, i, 0.0, 1.0, 0.0, r - m[p + 1]) }
+        for b in 0..blocks {
+            let o = M_BLOCKS + b * BLOCK_F
+            let dx = m[p] - m[o]
+            let dz = m[p + 2] - m[o + 2]
+            let reach = m[o + 3] + m[o + 5] + r
+            if std.f32.abs(dx) > reach || std.f32.abs(dz) > reach { continue }
+            let dy = m[p + 1] - m[o + 1]
+            let lu = dx * m[o + 6] + dy * m[o + 7] + dz * m[o + 8]
+            let lv = dx * m[o + 9] + dy * m[o + 10] + dz * m[o + 11]
+            let lw = dx * m[o + 12] + dy * m[o + 13] + dz * m[o + 14]
+            let eu = m[o + 3] + r - std.f32.abs(lu)
+            let ev = m[o + 4] + r - std.f32.abs(lv)
+            let ew = m[o + 5] + r - std.f32.abs(lw)
+            if eu <= 0.0 || ev <= 0.0 || ew <= 0.0 { continue }
+            // Leaves through the nearest face.
+            let axis: u64 = 6
+            let sense: f32 = if lu < 0.0 { -1.0 } else { 1.0 }
+            let depth = eu
+            if ev <= depth { axis = 9; sense = if lv < 0.0 { -1.0 } else { 1.0 }; depth = ev }
+            if ew < depth { axis = 12; sense = if lw < 0.0 { -1.0 } else { 1.0 }; depth = ew }
+            support(mut m, k, i, m[o + axis] * sense, m[o + axis + 1] * sense, m[o + axis + 2] * sense, depth)
+        }
+    }
+}
+
+/// Broad phase: for each node, the triangles of OTHER cars that are nearby.
+fn candidates(m: [f32], mut k: [u32]) {
+    k[N_CAND] = 0
+    let cars = k[N_CARS].to_u64()
+    if cars < 2 { return }
+    let nodes = k[N_NODES].to_u64()
+    let slack: f32 = 0.34
+    let total: u64 = 0
+    for i in 0..nodes {
+        let owner = k[K_NODES + i * NODE_K].to_u64()
+        let p = M_NODES + i * NODE_F
+        let (x, y, z) = (m[p], m[p + 1], m[p + 2])
+        for c in 0..cars {
+            if c == owner { continue }
+            let f = M_CARS + c * CAR_F
+            if x < m[f] - slack || x > m[f + 3] + slack { continue }
+            if z < m[f + 2] - slack || z > m[f + 5] + slack { continue }
+            if y < m[f + 1] - slack || y > m[f + 4] + slack { continue }
+            let q = K_CARS + c * CAR_K
+            let t0 = k[q + 5].to_u64()
+            let nt = k[q + 6].to_u64()
+            for t in t0..t0 + nt {
+                let r = K_TRIS + t * TRI_K
+                let a = M_NODES + k[r].to_u64() * NODE_F
+                let b = M_NODES + k[r + 1].to_u64() * NODE_F
+                let d = M_NODES + k[r + 2].to_u64() * NODE_F
+                if x < std.f32.min(m[a], std.f32.min(m[b], m[d])) - slack { continue }
+                if x > std.f32.max(m[a], std.f32.max(m[b], m[d])) + slack { continue }
+                if z < std.f32.min(m[a + 2], std.f32.min(m[b + 2], m[d + 2])) - slack { continue }
+                if z > std.f32.max(m[a + 2], std.f32.max(m[b + 2], m[d + 2])) + slack { continue }
+                if y < std.f32.min(m[a + 1], std.f32.min(m[b + 1], m[d + 1])) - slack { continue }
+                if y > std.f32.max(m[a + 1], std.f32.max(m[b + 1], m[d + 1])) + slack { continue }
+                if total >= MAX_CAND { k[N_CAND] = total.to_u32(); return }
+                k[K_CAND + total * 2] = i.to_u32()
+                k[K_CAND + total * 2 + 1] = t.to_u32()
+                total += 1
+            }
+        }
+    }
+    k[N_CAND] = total.to_u32()
+}
+
+/// Node against triangle. The impulse is shared among the three vertices by the barycentric
+/// weights, so what one car gains the other loses: momentum is conserved.
+fn contacts(mut m: [f32], k: [u32], h: f32) {
+    let total = k[N_CAND].to_u64()
+    let i: u64 = 0
+    while i < total {
+        let node = k[K_CAND + i * 2].to_u64()
+        let p = M_NODES + node * NODE_F
+        let radius = std.f32.min(m[p + 7], 0.24)
+        let (px, py, pz) = (m[p], m[p + 1], m[p + 2])
+        // Among all neighboring triangles, the one closest to the surface.
+        let best: f32 = -0.5
+        let which: u64 = 0
+        let (nx, ny, nz): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        let (wa, wb, wc): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        while i < total && k[K_CAND + i * 2].to_u64() == node {
+            let t = k[K_CAND + i * 2 + 1].to_u64()
+            i += 1
+            let r = K_TRIS + t * TRI_K
+            let a = M_NODES + k[r].to_u64() * NODE_F
+            let b = M_NODES + k[r + 1].to_u64() * NODE_F
+            let c = M_NODES + k[r + 2].to_u64() * NODE_F
+            let (ux, uy, uz) = (m[b] - m[a], m[b + 1] - m[a + 1], m[b + 2] - m[a + 2])
+            let (vx, vy, vz) = (m[c] - m[a], m[c + 1] - m[a + 1], m[c + 2] - m[a + 2])
+            let cx = uy * vz - uz * vy
+            let cy = uz * vx - ux * vz
+            let cz = ux * vy - uy * vx
+            let area = cx * cx + cy * cy + cz * cz
+            if !(area > 0.000001) { continue }
+            let inv = 1.0 / std.f32.sqrt(area)
+            let (ex, ey, ez) = (px - m[a], py - m[a + 1], pz - m[a + 2])
+            let d = (ex * cx + ey * cy + ez * cz) * inv
+            if d > radius || d <= best { continue }
+            let uu = ux * ux + uy * uy + uz * uz
+            let vv = vx * vx + vy * vy + vz * vz
+            let uv = ux * vx + uy * vy + uz * vz
+            let eu = ex * ux + ey * uy + ez * uz
+            let ev = ex * vx + ey * vy + ez * vz
+            let den = uu * vv - uv * uv
+            if !(den > 0.000001) { continue }
+            let s = (vv * eu - uv * ev) / den
+            let tt = (uu * ev - uv * eu) / den
+            if s < -0.08 || tt < -0.08 || s + tt > 1.1 { continue }
+            let s1 = std.f32.clamp(s, 0.0, 1.0)
+            let t1 = std.f32.clamp(tt, 0.0, 1.0 - s1)
+            best = d; which = t
+            nx = cx * inv; ny = cy * inv; nz = cz * inv
+            wa = 1.0 - s1 - t1; wb = s1; wc = t1
+        }
+        if best <= -0.45 { continue }
+        let r = K_TRIS + which * TRI_K
+        let a = M_NODES + k[r].to_u64() * NODE_F
+        let b = M_NODES + k[r + 1].to_u64() * NODE_F
+        let c = M_NODES + k[r + 2].to_u64() * NODE_F
+        let rx = m[p + 3] - (m[a + 3] * wa + m[b + 3] * wb + m[c + 3] * wc)
+        let ry = m[p + 4] - (m[a + 4] * wa + m[b + 4] * wb + m[c + 4] * wc)
+        let rz = m[p + 5] - (m[a + 5] * wa + m[b + 5] * wb + m[c + 5] * wc)
+        let vn = rx * nx + ry * ny + rz * nz
+        // Outside but close: lets it come until it touches. Inside: pushes it out, slowly.
+        let target = if best > 0.0 { -best / h * 0.2 } else { std.f32.min(-best * 16.0, 1.4) }
+        if vn >= target { continue }
+        let mass = m[p + 6] + wa * wa * m[a + 6] + wb * wb * m[b + 6] + wc * wc * m[c + 6]
+        let jn = (target - vn) / mass
+        let (tx, ty, tz) = (rx - nx * vn, ry - ny * vn, rz - nz * vn)
+        let vt = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+        let (jx, jy, jz) = (nx * jn, ny * jn, nz * jn)
+        if vt > 0.0001 {
+            let jt = std.f32.min(vt / mass, jn * 0.35) / vt
+            jx -= tx * jt; jy -= ty * jt; jz -= tz * jt
+        }
+        let ip = m[p + 6]
+        m[p + 3] += jx * ip; m[p + 4] += jy * ip; m[p + 5] += jz * ip
+        let ia = wa * m[a + 6]
+        let ib = wb * m[b + 6]
+        let ic = wc * m[c + 6]
+        m[a + 3] -= jx * ia; m[a + 4] -= jy * ia; m[a + 5] -= jz * ia
+        m[b + 3] -= jx * ib; m[b + 4] -= jy * ib; m[b + 5] -= jz * ib
+        m[c + 3] -= jx * ic; m[c + 4] -= jy * ic; m[c + 5] -= jz * ic
+        if vn < -3.0 {
+            // Notes the frame's strongest hit on both cars.
+            bang(mut m, k[K_NODES + node * NODE_K].to_u64(), -vn, px, py, pz)
+            bang(mut m, k[r + 3].to_u64(), -vn, px, py, pz)
+        }
+    }
+}
+
+fn walk(mut m: [f32], k: [u32], h: f32) {
+    let nodes = k[N_NODES].to_u64()
+    let g = m[G_GRAVITY] * h
+    for i in 0..nodes {
+        let p = M_NODES + i * NODE_F
+        m[p + 4] -= g
+        let (vx, vy, vz) = (m[p + 3], m[p + 4], m[p + 5])
+        let v2 = vx * vx + vy * vy + vz * vz
+        // Numerical seat belt: ceiling of 80 m/s and no NaN.
+        if !(v2 <= 6400.0) {
+            if std.f32.is_finite(v2) {
+                let cut = 80.0 / std.f32.sqrt(v2)
+                m[p + 3] *= cut; m[p + 4] *= cut; m[p + 5] *= cut
+            } else { m[p + 3] = 0.0; m[p + 4] = 0.0; m[p + 5] = 0.0 }
+        }
+        // Bodywork nodes hitting the ground also count as a hit.
+        m[p] += m[p + 3] * h; m[p + 1] += m[p + 4] * h; m[p + 2] += m[p + 5] * h
+    }
+}
+
+/// Distance to the nearest car on the way (a corridor ahead).
+fn obstacle(m: [f32], k: [u32], c: u64) -> f32 {
+    let f = M_CARS + c * CAR_F
+    let cx = (m[f] + m[f + 3]) * 0.5
+    let cz = (m[f + 2] + m[f + 5]) * 0.5
+    let nearby: f32 = 1000.0
+    for o in 0..k[N_CARS].to_u64() {
+        if o == c { continue }
+        let g = M_CARS + o * CAR_F
+        let dx = (m[g] + m[g + 3]) * 0.5 - cx
+        let dz = (m[g + 2] + m[g + 5]) * 0.5 - cz
+        let ahead = dx * m[f + 13] + dz * m[f + 14]
+        let side = dz * m[f + 13] - dx * m[f + 14]
+        if ahead > 0.0 && std.f32.abs(side) < 2.6 { nearby = std.f32.min(nearby, ahead) }
+    }
+    nearby
+}
+
+/// In Derby mode: aims at the nearest live car and backs up after touching it.
+fn hunt(mut m: [f32], k: [u32], c: u64) {
+    let f = M_CARS + c * CAR_F
+    let cx = (m[f] + m[f + 3]) * 0.5
+    let cz = (m[f + 2] + m[f + 5]) * 0.5
+    let (ax, az): (f32, f32) = (-cx, -cz)
+    let nearby: f32 = 1.0e9
+    for o in 0..k[N_CARS].to_u64() {
+        let q = K_CARS + o * CAR_K
+        if o == c || k[q] == BOX || k[q + 7] == EXPLODED { continue }
+        let g = M_CARS + o * CAR_F
+        let dx = (m[g] + m[g + 3]) * 0.5 - cx
+        let dz = (m[g + 2] + m[g + 5]) * 0.5 - cz
+        let d = dx * dx + dz * dz
+        if d < nearby { nearby = d; ax = dx; az = dz }
+    }
+    let error = std.f32.atan2(az * m[f + 13] - ax * m[f + 14], ax * m[f + 13] + az * m[f + 14])
+    // In reverse the steering is flipped.
+    let turn = std.f32.clamp(error, -0.45, 0.45)
+    m[f + 10] = if m[f + 24] > 0.0 { -turn } else { turn }
+    // Stuck to another one for a while: shifts into reverse. The clock ticks every 4 ms.
+    if m[f + 24] > 0.0 { m[f + 24] = std.f32.max(m[f + 24] - 0.004, 0.0) }
+    else if std.f32.abs(m[f + 19]) < 1.2 {
+        m[f + 24] -= 0.004
+        if m[f + 24] < -0.9 { m[f + 24] = 1.3 }
+    }
+}
+
+/// Weight transfer: braking makes the front dive, cornering makes the body roll.
+/// It is a couple (down on one side, equally up on the other), so it creates no
+/// motion out of nothing; the suspension holds it.
+fn weight(mut m: [f32], k: [u32], c: u64, dt: f32) {
+    let q = K_CARS + c * CAR_K
+    let f = M_CARS + c * CAR_F
+    let mo = mold(k[q])
+    let base = k[q + 1].to_u64()
+    let hull = k[q + 10].to_u64()
+    let (vx, vz) = (m[f + 11], m[f + 12])
+    let ax = (vx - m[f + 26]) / dt
+    let az = (vz - m[f + 27]) / dt
+    m[f + 26] = vx; m[f + 27] = vz
+    let supported: u32 = 0
+    for r in 0..4u64 { if m[M_NODES + (base + hull + r) * NODE_F + 1] < mo.radius + 0.08 { supported += 1 } }
+    // In a hit the acceleration is huge: there the struts are in charge.
+    let calm = ax * ax + az * az < 400.0 && supported >= 3
+    let along: f32 = if calm { std.f32.clamp(ax * m[f + 13] + az * m[f + 14], -10.0, 10.0) } else { 0.0 }
+    let lat: f32 = if calm { std.f32.clamp(az * m[f + 13] - ax * m[f + 14], -10.0, 10.0) } else { 0.0 }
+    m[f + 25] += (along - m[f + 25]) * 0.08
+    let a = m[f + 25]
+    if std.f32.abs(a) < 0.3 && std.f32.abs(lat) < 0.3 { return }
+    let (front, rear): (f32, f32) = (0.0, 0.0)
+    let (left, dir): (f32, f32) = (0.0, 0.0)
+    for i in 0..hull {
+        let p = M_NODES + (base + i) * NODE_F
+        if m[p + 9] > 0.0 { front += m[p + 12] } else { rear += m[p + 12] }
+        if m[p + 11] > 0.1 { dir += m[p + 12] } else if m[p + 11] < -0.1 { left += m[p + 12] }
+    }
+    if !(front > 0.0 && rear > 0.0 && left > 0.0 && dir > 0.0) { return }
+    let jp = mo.mass * a * 1.1 / (mo.axis_f - mo.axis_t) * dt
+    let jr = mo.mass * lat * 0.5 / (mo.gauge * 2.0) * dt
+    for i in 0..hull {
+        let p = M_NODES + (base + i) * NODE_F
+        if m[p + 9] > 0.0 { m[p + 4] += jp / front } else { m[p + 4] -= jp / rear }
+        // In a corner the bodywork leans outward.
+        if m[p + 11] > 0.1 { m[p + 4] += jr / dir } else if m[p + 11] < -0.1 { m[p + 4] -= jr / left }
+    }
+}
+
+/// Autopilot: returns to its lane while the car is in one piece,
+/// and hits the brakes when it sees it is going to crash.
+fn driver(mut m: [f32], mut k: [u32], dt: f32) {
+    let cars = k[N_CARS].to_u64()
+    let derby = m[G_DERBY] > 0.5
+    for c in 0..cars {
+        let f = M_CARS + c * CAR_F
+        if k[K_CARS + c * CAR_K] == BOX { continue }
+        weight(mut m, k, c, dt)
+        let engine = k[K_CARS + c * CAR_K + 13]
+        if engine != 1 { m[f + 10] *= 0.99; continue }
+        if derby { hunt(mut m, k, c); continue }
+        let v = m[f + 19]
+        // A car launched by hand does not brake (K_CARS + 15).
+        if k[K_CARS + c * CAR_K + 15] == 0 && v > 8.0 && obstacle(m, k, c) < v * 0.38 + 3.0 { k[K_CARS + c * CAR_K + 13] = 2 }
+        // Went past the block without crashing: shuts off and brakes before entering the buildings.
+        if std.f32.abs(m[f]) > 48.0 && m[f] * m[f + 11] > 0.0 || std.f32.abs(m[f + 2]) > 48.0 && m[f + 2] * m[f + 12] > 0.0 {
+            k[K_CARS + c * CAR_K + 13] = 0
+        }
+        let (lx, lz) = (m[f + 15], m[f + 16])
+        let error = m[f + 13] * lz - m[f + 14] * lx
+        let cx = (m[f] + m[f + 3]) * 0.5 - m[f + 17]
+        let cz = (m[f + 2] + m[f + 5]) * 0.5 - m[f + 18]
+        let detour = cz * lx - cx * lz
+        m[f + 10] = std.f32.clamp(error * 1.2 - detour * 0.09, -0.3, 0.3)
+    }
+}
+
+/// A hit breaks the mounts near the point of impact. Hinges
+/// resist more, which is why the hood lifts and keeps swinging.
+fn tear_off(mut m: [f32], mut k: [u32], c: u64, force: f32) {
+    let q = K_CARS + c * CAR_K
+    let f = M_CARS + c * CAR_F
+    let (x, y, z) = (m[f + 21], m[f + 22], m[f + 23])
+    let radius = 0.55 + force * 0.035
+    let chance = std.f32.clamp((force - 7.0) / 14.0, 0.0, 0.95)
+    let v0 = k[q + 3].to_u64()
+    for i in v0..v0 + k[q + 4].to_u64() {
+        let v = K_STRUTS + i * STRUT_K
+        if k[v + 2] & (FIXATION | BROKEN) != FIXATION { continue }
+        let p = M_NODES + k[v + 1].to_u64() * NODE_F
+        let (dx, dy, dz) = (m[p] - x, m[p + 1] - y, m[p + 2] - z)
+        let wheel = k[v + 3] >= 6
+        let reach = if wheel { radius * 0.6 } else { radius }
+        if dx * dx + dy * dy + dz * dz > reach * reach { continue }
+        let hinge = !wheel && m[M_STRUTS + i * STRUT_F + 5] > 0.3
+        let precise = if wheel { std.f32.clamp((force - 16.0) / 22.0, 0.0, 0.8) } else if hinge { std.f32.clamp((force - 24.0) / 30.0, 0.0, 0.4) } else { chance }
+        // A random draw per piece and node: the mounts of one node fall together.
+        if luck(k[v + 1] * 13 + k[v + 3]) * 0.5 + 0.5 < precise { k[v + 2] |= BROKEN }
+    }
+}
+
+/// When almost all the mounts of a piece (or wheel) broke, the rest goes with them.
+/// Hinged pieces take more: they hang there, flapping.
+fn loose_pieces(mut m: [f32], mut k: [u32], c: u64) {
+    let q = K_CARS + c * CAR_K
+    let f = M_CARS + c * CAR_F
+    if k[q] == BOX { return }
+    let v0 = k[q + 3].to_u64()
+    let nv = k[q + 4].to_u64()
+    let whole: [u64; 10] = [0; 10]
+    let all: [u64; 10] = [0; 10]
+    for i in v0..v0 + nv {
+        let v = K_STRUTS + i * STRUT_K
+        if k[v + 2] & FIXATION == 0 { continue }
+        let p = k[v + 3].to_u64()
+        all[p] += 1
+        if k[v + 2] & BROKEN == 0 { whole[p] += 1 }
+    }
+    for i in 0..10u64 {
+        let bit = 1u32 << i.to_u32()
+        if k[q + 9] & bit != 0 || all[i] == 0 { continue }
+        let minimum = if i < 4 { all[i] / 5 } else if i < 6 { all[i] / 2 } else { all[i] / 2 }
+        if whole[i] > minimum { continue }
+        k[q + 9] |= bit
+        for j in v0..v0 + nv {
+            let v = K_STRUTS + j * STRUT_K
+            if k[v + 2] & FIXATION != 0 && k[v + 3].to_u64() == i { k[v + 2] |= BROKEN }
+        }
+        event(mut m, mut k, EV_RELEASED, m[f + 21], m[f + 22], m[f + 23], c.to_f32(), i.to_f32(), 0.0, 0.0)
+    }
+}
+
+/// The tank is under the floor: at the back in cars, in the middle of the chassis in the truck.
+pub fn at_tank(kind: u32) -> u64 { hull_node(if kind == TRUCK { 4 } else { 1 }, 1, 0) }
+
+fn light(mut m: [f32], mut k: [u32], c: u64, time: f32) {
+    let q = K_CARS + c * CAR_K
+    let f = M_CARS + c * CAR_F
+    k[q + 7] = IN_FLAMES
+    m[f + 9] = time
+    let p = M_NODES + (k[q + 1].to_u64() + hull_node(mold(k[q]).n - 2, 1, 1)) * NODE_F
+    event(mut m, mut k, EV_FIRE, m[p], m[p + 1], m[p + 2], c.to_f32(), 0.0, 0.0, m[f + 7])
+}
+
+fn leak(mut m: [f32], mut k: [u32], c: u64, time: f32) {
+    let q = K_CARS + c * CAR_K
+    let f = M_CARS + c * CAR_F
+    k[q + 7] = LEAKING
+    m[f + 9] = time
+    let p = M_NODES + (k[q + 1].to_u64() + at_tank(k[q])) * NODE_F
+    event(mut m, mut k, EV_LEAK, m[p], m[p + 1], m[p + 2], c.to_f32(), 0.0, 0.0, 0.0)
+}
+
+/// Decides whether a crash becomes drama. Exploding at once takes a very strong hit on the
+/// tank; the rest is a leak or an engine fire, with a few seconds of tension.
+fn danger(mut m: [f32], mut k: [u32], c: u64, force: f32, dt: f32) {
+    let q = K_CARS + c * CAR_K
+    let f = M_CARS + c * CAR_F
+    let mode = m[G_EXPLOSIONS]
+    if mode < 0.5 { return }
+    let rare = mode < 1.5
+    let always = mode > 2.5
+    // Each car has its own timing, so things do not happen in chorus.
+    let manner = ((c * 7) % 11).to_f32() / 11.0
+    let state = k[q + 7]
+    // In "normal", the first strong hit lights one car's fuse. It follows a
+    // short script (leaks, catches fire, explodes) and, until then, the others do not steal the scene.
+    let wick = m[G_WICK] == (c + 1).to_f32()
+    let waiting = !always && m[G_DERBY] < 0.5 && m[G_WICK] > 0.0 && !wick
+        && k[K_CARS + (m[G_WICK].to_u64() - 1) * CAR_K + 7] != EXPLODED
+    if !wick && (state == WHOLE || state == LEAKING) {
+        let t = M_NODES + (k[q + 1].to_u64() + at_tank(k[q])) * NODE_F
+        let dx = m[f + 21] - m[t]
+        let dy = m[f + 22] - m[t + 1]
+        let dz = m[f + 23] - m[t + 2]
+        let at_target = dx * dx + dy * dy + dz * dz < 2.2
+        let direct: f32 = if always { 14.0 } else if rare { 29.0 } else { 24.0 }
+        let pierce: f32 = if always { 8.0 } else if rare { 19.0 } else { 13.0 }
+        if !waiting && at_target && force > direct { k[q + 12] = 1; light(mut m, mut k, c, 0.15); return }
+        if state == WHOLE && at_target && force > pierce {
+            leak(mut m, mut k, c, if always { 0.8 } else { 2.2 + manner * 1.5 })
+            return
+        }
+        // Crushed engine: a lot of absorbed energy and a violent hit.
+        let threshold = 30000.0 * std.f32.min(mold(k[q]).mass / 1450.0, 2.2)
+        let factor: f32 = if always { 1.0 } else if rare { 3.4 } else { 2.0 }
+        let peak: f32 = if always { 13.0 } else if rare { 29.0 } else { 18.0 }
+        if !waiting && state == WHOLE && m[f + 7] > threshold * factor && m[f + 8] > peak {
+            light(mut m, mut k, c, if always { 1.7 + manner * 2.0 } else { 6.0 + manner * 4.0 })
+            return
+        }
+    }
+    if k[q + 7] == LEAKING {
+        m[f + 9] -= dt
+        if m[f + 9] <= 0.0 {
+            // The gasoline on the ground catches fire; the tank still holds a little.
+            if !waiting { k[q + 12] = 1 }
+            light(mut m, mut k, c, if wick { 1.6 } else if always { 1.2 } else { 4.0 + manner * 3.0 })
+        }
+    } else if k[q + 7] == IN_FLAMES {
+        m[f + 9] -= dt
+        if m[f + 9] > 0.0 { return }
+        // Fire that did not reach the tank burns, smokes and dies out (except in "always").
+        if !always && k[q + 12] == 0 { k[q + 7] = BURNED }
+        else { detonate_car(mut m, mut k, c.to_u32()) }
+    }
+}
+
+/// Hits, fire, pieces that came off: whatever happens once per frame.
+fn aftermath(mut m: [f32], mut k: [u32], dt: f32) {
+    let cars = k[N_CARS].to_u64()
+    for c in 0..cars {
+        let f = M_CARS + c * CAR_F
+        let q = K_CARS + c * CAR_K
+        let force = m[f + 20]
+        if k[q] == BOX {
+            if force > 4.0 { event(mut m, mut k, EV_HIT, m[f + 21], m[f + 22], m[f + 23], c.to_f32(), 0.0, 0.0, force * 0.4) }
+            m[f + 20] = 0.0
+            continue
+        }
+        if force > 3.0 {
+            event(mut m, mut k, EV_HIT, m[f + 21], m[f + 22], m[f + 23], c.to_f32(), 0.0, 0.0, force)
+            // In the derby the engine only dies when the car becomes a wreck; until then it backs up and returns.
+            if m[G_DERBY] > 0.5 {
+                if force > 6.0 && m[f + 24] <= 0.0 { m[f + 24] = 0.9 + ((c * 3) % 5).to_f32() * 0.15 }
+                if m[f + 7] > 260000.0 || k[q + 7] != WHOLE { k[q + 13] = 0 }
+            } else if force > 4.5 { k[q + 13] = 0 }
+            if force > m[f + 8] { m[f + 8] = force }
+            if force > 8.0 { tear_off(mut m, mut k, c, force) }
+            if force > 10.0 { burst(mut m, mut k, c, m[f + 21], m[f + 22], m[f + 23], 0.9 + force * 0.05) }
+        }
+        if force > 13.0 && m[G_EXPLOSIONS] > 1.5 && m[G_WICK] == 0.0 && k[q + 7] == WHOLE {
+            m[G_WICK] = (c + 1).to_f32()
+            leak(mut m, mut k, c, 1.1)
+        }
+        danger(mut m, mut k, c, force, dt)
+        cargo(mut m, mut k, c, force, dt)
+        m[f + 20] = 0.0
+        loose_pieces(mut m, mut k, c)
+    }
+    glasses(mut m, mut k)
+}
+
+/// The 4 corners of window `j`. Order: side ones (2 per cab cell),
+/// windshield, rear window.
+fn window_corners(mo: Mold, j: u64) -> [u64; 4] {
+    let cells = mo.r1 - mo.r0
+    if j < cells * 2 {
+        let e = mo.r0 + j / 2
+        let col = (j % 2) * 2
+        [hull_node(e, col, 1), hull_node(e + 1, col, 1), roof_node(mo, e + 1, col), roof_node(mo, e, col)]
+    } else {
+        let e = if j == cells * 2 { mo.r1 } else { mo.r0 }
+        [hull_node(e, 0, 1), hull_node(e, 2, 1), roof_node(mo, e, 2), roof_node(mo, e, 0)]
+    }
+}
+
+fn window_center(m: [f32], base: u64, corners: [u64; 4]) -> (f32, f32, f32) {
+    let (x, y, z): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for a in 0..4u64 {
+        let p = M_NODES + (base + corners[a]) * NODE_F
+        x += m[p] * 0.25; y += m[p + 1] * 0.25; z += m[p + 2] * 0.25
+    }
+    (x, y, z)
+}
+
+fn break_pane(mut m: [f32], mut k: [u32], c: u64, j: u64, x: f32, y: f32, z: f32) {
+    let q = K_CARS + c * CAR_K
+    k[q + 8] |= 1u32 << j.to_u32()
+    let f = M_CARS + c * CAR_F
+    event(mut m, mut k, EV_GLASS, x, y, z, c.to_f32(), j.to_f32(), 0.0, std.f32.abs(m[f + 19]))
+}
+
+/// The wave of a hit (or explosion) bursts the windows less than `radius` meters away.
+fn burst(mut m: [f32], mut k: [u32], c: u64, x: f32, y: f32, z: f32, radius: f32) {
+    let q = K_CARS + c * CAR_K
+    if k[q] == BOX { return }
+    let mo = mold(k[q])
+    for j in 0..(mo.r1 - mo.r0) * 2 + 2 {
+        if k[q + 8] & (1u32 << j.to_u32()) != 0 { continue }
+        let (cx, cy, cz) = window_center(m, k[q + 1].to_u64(), window_corners(mo, j))
+        let (dx, dy, dz) = (cx - x, cy - y, cz - z)
+        if dx * dx + dy * dy + dz * dz < radius * radius { break_pane(mut m, mut k, c, j, cx, cy, cz) }
+    }
+}
+
+/// A window also shatters when its frame bends more than 4%.
+fn glasses(mut m: [f32], mut k: [u32]) {
+    let cars = k[N_CARS].to_u64()
+    for c in 0..cars {
+        let q = K_CARS + c * CAR_K
+        if k[q] == BOX { continue }
+        let mo = mold(k[q])
+        let base = k[q + 1].to_u64()
+        for j in 0..(mo.r1 - mo.r0) * 2 + 2 {
+            if k[q + 8] & (1u32 << j.to_u32()) != 0 { continue }
+            let corners = window_corners(mo, j)
+            let crooked = false
+            for a in 0..4u64 {
+                for b in a + 1..4u64 {
+                    let pa = M_NODES + (base + corners[a]) * NODE_F
+                    let pb = M_NODES + (base + corners[b]) * NODE_F
+                    let (x, y, z) = (m[pb] - m[pa], m[pb + 1] - m[pa + 1], m[pb + 2] - m[pa + 2])
+                    let (u, v, w) = (m[pb + 9] - m[pa + 9], m[pb + 10] - m[pa + 10], m[pb + 11] - m[pa + 11])
+                    let now = std.f32.sqrt(x * x + y * y + z * z)
+                    let before = std.f32.sqrt(u * u + v * v + w * w)
+                    if std.f32.abs(now - before) > before * 0.042 { crooked = true }
+                }
+            }
+            if !crooked { continue }
+            let (x, y, z) = window_center(m, base, corners)
+            break_pane(mut m, mut k, c, j, x, y, z)
+        }
+    }
+}
+
+/// Advances `steps` steps of `h` seconds. Events accumulate until the page clears them.
+@export("crash_step")
+pub fn crash_step(mut m: [f32], mut k: [u32], h: f32, steps: u32) {
+    step(mut m, mut k, h, steps)
+}
+
+fn step(mut m: [f32], mut k: [u32], h: f32, steps: u32) {
+    if m.len < M_END || k.len < K_END || steps == 0 { return }
+    let cars = k[N_CARS].to_u64()
+    for _ in 0..steps {
+        if k[N_STEPS] % 8 == 0 {
+            for c in 0..cars { refresh_car(mut m, k, c) }
+            driver(mut m, mut k, h * 8.0)
+            candidates(m, mut k)
+        }
+        struts(mut m, mut k, h)
+        contacts(mut m, k, h)
+        ground_e_blocks(mut m, k)
+        walk(mut m, k, h)
+        k[N_STEPS] = (k[N_STEPS] + 1) % 1024
+    }
+    m[G_TIME] += h * steps.to_f32()
+    for c in 0..cars { refresh_car(mut m, k, c) }
+    aftermath(mut m, mut k, h * steps.to_f32())
+}
+
+/// Pseudo-random number in [-1, 1], the same for the same seed.
+@overflow(wrap)
+pub fn luck(seed: u32) -> f32 {
+    let x = seed * 747796405 + 2891336453
+    let y = ((x >> ((x >> 28) + 4)) ^ x) * 277803737
+    ((y >> 22) ^ y).to_f32() / 2147483648.0 - 1.0
+}
+
+/// Explodes car `c`: the shock wave throws the car itself upward, tears off its
+/// pieces and pushes everything around it.
+@export("crash_detonate")
+pub fn crash_detonate(mut m: [f32], mut k: [u32], c: u32) {
+    if m.len < M_END || k.len < K_END || c >= k[N_CARS] { return }
+    detonate_car(mut m, mut k, c)
+}
+
+fn detonate_car(mut m: [f32], mut k: [u32], c: u32) {
+    let car = c.to_u64()
+    let q = K_CARS + car * CAR_K
+    if k[q + 7] == EXPLODED || k[q] == BOX { return }
+    refresh_car(mut m, k, car)
+    let f = M_CARS + car * CAR_F
+    let cx = (m[f] + m[f + 3]) * 0.5
+    let cy = m[f + 1] - 0.45
+    let cz = (m[f + 2] + m[f + 5]) * 0.5
+    k[q + 7] = 2
+    k[q + 13] = 0
+    let mass = mold(k[q]).mass
+    let lightweight = std.f32.clamp(std.f32.sqrt(1600.0 / mass), 0.55, 1.1)
+    let turn_x = luck(c * 31 + 5) * 1.6
+    let turn_z = luck(c * 31 + 9) * 2.2
+    let nodes = k[N_NODES].to_u64()
+    for i in 0..nodes {
+        let p = M_NODES + i * NODE_F
+        let owner = k[K_NODES + i * NODE_K].to_u64()
+        let (dx, dy, dz) = (m[p] - cx, m[p + 1] - cy, m[p + 2] - cz)
+        let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz) + 0.001
+        if d > 11.0 { continue }
+        let (ux, uy, uz) = (dx / d, dy / d, dz / d)
+        if owner == car {
+            let s = i.to_u32()
+            m[p + 3] += (ux * 3.4 + luck(s * 3) * 2.4 - turn_z * (m[p + 1] - cy) * 0.0) * lightweight
+            m[p + 4] += (5.6 + uy * 2.6 + luck(s * 3 + 1) * 1.8 + turn_z * dx * 0.55 - turn_x * dz * 0.55) * lightweight
+            m[p + 5] += (uz * 3.4 + luck(s * 3 + 2) * 2.4) * lightweight
+            m[p + 8] = std.f32.min(m[p + 8] + 0.4, 1.5)
+        } else {
+            let s = 1.0 - d / 11.0
+            let shove = s * s * 15.0
+            m[p + 3] += ux * shove
+            m[p + 4] += (std.f32.max(uy, 0.0) * shove * 0.5 + s * s * 4.0)
+            m[p + 5] += uz * shove
+        }
+    }
+    for o in 0..k[N_CARS].to_u64() {
+        if o == car { continue }
+        let g = M_CARS + o * CAR_F
+        let dx = (m[g] + m[g + 3]) * 0.5 - cx
+        let dz = (m[g + 2] + m[g + 5]) * 0.5 - cz
+        let s = std.f32.max(1.0 - std.f32.sqrt(dx * dx + dz * dz) / 9.0, 0.0)
+        if s > 0.0 {
+            m[g + 7] += s * s * 90000.0
+            m[g + 8] = std.f32.max(m[g + 8], s * 24.0)
+            // Chain reaction with a warning: the nearby neighbor starts leaking.
+            let r = K_CARS + o * CAR_K
+            if s > 0.62 && k[r + 7] == WHOLE && k[r] != BOX && m[G_EXPLOSIONS] > 1.5 {
+                leak(mut m, mut k, o, 1.0 + s)
+            }
+        }
+    }
+    // Tears off the pieces and two wheels.
+    let v0 = k[q + 3].to_u64()
+    let nv = k[q + 4].to_u64()
+    for i in v0..v0 + nv {
+        let v = K_STRUTS + i * STRUT_K
+        if k[v + 2] & FIXATION == 0 { continue }
+        let piece_i = k[v + 3]
+        if piece_i < 6 || piece_i == 6 + c % 4 || piece_i == 6 + (c + 3) % 4 { k[v + 2] |= BROKEN }
+    }
+    burst(mut m, mut k, car, cx, cy + 1.0, cz, 9.0)
+    cargo_explode(mut m, k, car)
+    event(mut m, mut k, EV_BOOM, cx, m[f + 1] + 0.5, cz, c.to_f32(), 0.0, 0.0, mass)
+}
+
+/// Total mechanical energy (kinetic + gravity + springs). Only the tests use it.
+@export("crash_energy")
+pub fn crash_energy(m: [f32], k: [u32]) -> f32 {
+    energy(m, k)
+}
+
+fn energy(m: [f32], k: [u32]) -> f32 {
+    if m.len < M_END || k.len < K_END { return 0.0 }
+    let e: f32 = 0.0
+    for i in 0..k[N_NODES].to_u64() {
+        let p = M_NODES + i * NODE_F
+        let v2 = m[p + 3] * m[p + 3] + m[p + 4] * m[p + 4] + m[p + 5] * m[p + 5]
+        e += m[p + 12] * (0.5 * v2 + m[G_GRAVITY] * m[p + 1])
+    }
+    for i in 0..k[N_STRUTS].to_u64() {
+        let q = K_STRUTS + i * STRUT_K
+        if k[q + 2] & BROKEN != 0 { continue }
+        let v = M_STRUTS + i * STRUT_F
+        let a = M_NODES + k[q].to_u64() * NODE_F
+        let b = M_NODES + k[q + 1].to_u64() * NODE_F
+        let (x, y, z) = (m[b] - m[a], m[b + 1] - m[a + 1], m[b + 2] - m[a + 2])
+        let d = std.f32.sqrt(x * x + y * y + z * z) - m[v]
+        e += 0.5 * m[v + 2] * d * d
+    }
+    e
+}

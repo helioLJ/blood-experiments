@@ -1,0 +1,404 @@
+/// The garden: composes the scenery, advances time, paints, rains, lights up, and the fireflies.
+/// The rules of the materials are in `materials.blood`; the flowers, in `plants.blood`.
+///
+/// JavaScript owns the memory. The grid `g` has three layers of `w * h` bytes:
+/// the material, extra data (moisture, fire life, species) and the mark of who already moved.
+/// The outer frame is always stone: that way no rule has to ask whether it left the grid.
+namespace garden
+
+pub const STATE: u64 = 12
+const LUCK: u64 = 0     // random generator state
+const TICK: u64 = 1
+const SERIAL: u64 = 2
+const RAINING: u64 = 3  // steps of rain left
+const WATER: u64 = 4      // water cells counted on the last step
+const ROOTS: u64 = 5
+const TARGET: u64 = 6      // how much water the garden wants to have
+const CLOUD: u64 = 7     // where the automatic rain falls
+// Counters the page reads to check off the discoveries.
+const SPROUTS: u64 = 8
+const BURNED: u64 = 9
+const ERASED: u64 = 10
+const SPARK: u64 = 11   // next slot in the spark list
+
+/// Xorshift generator: fast, and the same seed always gives the same garden.
+@overflow(wrap)
+@inline
+pub fn roll(mut s: [u32], n: u32) -> u32 {
+    let x = s[LUCK]
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    s[LUCK] = x
+    x % n
+}
+
+/// True `n` out of every 1000 times.
+@inline
+pub fn chance(mut s: [u32], per_thousand: u32) -> bool { roll(mut s, 1000) < per_thousand }
+
+/// One step of the world. Bottom to top, so a drop does not fall the whole screen at once.
+pub fn step(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64, sun: u32) {
+    if w < 8 || h < 8 || g.len() < w * h * 4 || p.len() < MAX_NODES * STRIDE_LEN || s.len() < STATE { return }
+    s[TICK] += 1
+    let n = w * h
+    let turn_no = (s[TICK] % 255).to_u8() + 1
+    let water: u32 = 0
+    for k in 0..h - 2 {
+        let y = h - 2 - k
+        let invert = (s[TICK] + y.to_u32()) % 2 == 0
+        for c in 0..w - 2 {
+            let x = if invert { w - 2 - c } else { c + 1 }
+            let i = y * w + x
+            let m = g[i]
+            if m == 0 { continue }
+            if m == byte(.Water) { water += 1 }
+            if g[n * 2 + i] == turn_no { continue }
+            rule(mut g, mut p, mut s, w, h, i, sun != 0)
+        }
+    }
+    s[WATER] = water
+}
+
+/// A curtain of drops at the top, around the `center` column.
+fn dripping(mut g: [u8], mut s: [u32], w: u64, center: u64, width: u64, drops: u64) {
+    for _ in 0..drops {
+        let x = std.num.clamp<i64>(center.to_i64() + roll(mut s, width.to_u32()).to_i64() - (width / 2).to_i64(), 1, w.to_i64() - 2).to_u64()
+        let i = (1 + roll(mut s, 6).to_u64()) * w + x
+        if g[i] == byte(.Air) { put(mut g, i, .Water, roll(mut s, 2).to_u8()) }
+    }
+}
+
+/// What happens when nobody touches anything: passing showers, seeds in the wind and new grass.
+/// `rain` is the user's button.
+pub fn weather(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64, rain: u32) -> u32 {
+    if w < 40 || h < 60 || g.len() < w * h * 4 || p.len() < MAX_NODES * STRIDE_LEN || s.len() < STATE { return 0 }
+    if rain != 0 {
+        dripping(mut g, mut s, w, w / 2, w, 7)
+    } else if s[RAINING] > 0 {
+        s[RAINING] -= 1
+        s[CLOUD] += if s[TICK] % 4 == 0 { 1 } else { 0 }
+        dripping(mut g, mut s, w, s[CLOUD].to_u64(), w / 4, 2)
+    } else if s[WATER] < s[TARGET] * 3 / 4 && roll(mut s, 600) == 0 {
+        s[RAINING] = 400
+        s[CLOUD] = roll(mut s, w.to_u32())
+    }
+    // The wind brings seeds when the garden is sparse.
+    let missing = s[ROOTS] < (w / 46).to_u32()
+    if s[TICK] % (if missing { 40 } else { 600 }) == 0 {
+        let x = 4 + roll(mut s, (w - 8).to_u32()).to_u64()
+        let i = 8 * w + x
+        if g[i] == byte(.Air) { put(mut g, i, .Seed, roll(mut s, SPECIES_LIST.to_u32()).to_u8()) }
+    }
+    sow_grass(mut g, mut p, mut s, w, h)
+    s[WATER]
+}
+
+/// Picks a random column; if the first ground from the top is moist soil, a tuft is born.
+fn sow_grass(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64) {
+    if roll(mut s, 2) != 0 { return }
+    let x = 2 + roll(mut s, (w - 4).to_u32()).to_u64()
+    for y in 20..h - 1 {
+        let i = y * w + x
+        match material(g[i]) {
+            .Air | .Plant => continue,
+            .Soil | .Compost => {
+                // Only on firm ground: falling soil does not grow grass in the air.
+                let firm = y + 6 < h && g[i + w * 5] != byte(.Air) && g[i + w * 2] != byte(.Air)
+                if firm && g[w * h + i] > 15 && g[i - w] == byte(.Air) && g[i - w - 1] != byte(.Plant) && g[i - w + 1] != byte(.Plant) {
+                    plant_grass(mut g, mut p, mut s, w, x, y - 1)
+                }
+                return
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Paints a circle with the tool: 0 erase, 1 stone, 2 soil, 4 water, 5 seed, 7 fire.
+pub fn paint(mut g: [u8], mut s: [u32], w: u64, h: u64, cx: i32, cy: i32, radius: i32, what: u32) {
+    if w < 8 || h < 8 || g.len() < w * h * 4 || s.len() < STATE || what > 10 { return }
+    let m = material(what.to_u8())
+    let r = std.num.clamp<i32>(radius, 0, 60)
+    // Fire is generous: its heat ignites plants slightly beyond the brush.
+    let slack = if m == .Fire { 5 } else { 0 }
+    for dy in -(r + slack)..=(r + slack) {
+        for dx in -(r + slack)..=(r + slack) {
+            let d = dx * dx + dy * dy
+            if d > (r + slack) * (r + slack) { continue }
+            let x = cx.to_i64() + dx.to_i64()
+            let y = cy.to_i64() + dy.to_i64()
+            if x < 1 || y < 1 || x >= w.to_i64() - 1 || y >= h.to_i64() - 1 { continue }
+            let i = y.to_u64() * w + x.to_u64()
+            if d > r * r {
+                if g[i] == byte(.Plant) { put(mut g, i, .Fire, IN_FUEL + 40) }
+                continue
+            }
+            let free = g[i] == byte(.Air) || g[i] == byte(.Smoke)
+            match m {
+                .Air => put(mut g, i, .Air, 0),
+                .Stone => put(mut g, i, .Stone, 0),
+                .Soil => { if (free || g[i] == byte(.Water)) && chance(mut s, 300) { put(mut g, i, .Soil, 30) } }
+                .Water => { if free && chance(mut s, 90) { put(mut g, i, .Water, roll(mut s, 2).to_u8()) } }
+                .Seed => { if free && chance(mut s, 12) { put(mut g, i, .Seed, OF_HAND + roll(mut s, SPECIES_LIST.to_u32()).to_u8()) } }
+                .Fire => {
+                    if g[i] == byte(.Plant) {
+                        put(mut g, i, .Fire, IN_FUEL + 40)
+                    } else if free && chance(mut s, 90) {
+                        put(mut g, i, .Fire, 30 + roll(mut s, 50).to_u8())
+                    }
+                }
+                _ => { if free { put(mut g, i, m, 0) } }
+            }
+        }
+    }
+}
+
+/// Connects the points `(us[k], ys[k])` with curves. Each point becomes a soft terrace.
+fn curve(u: f32, us: [f32; 6], ys: [f32; 6]) -> f32 {
+    for k in 0..5u64 {
+        if u <= us[k + 1] {
+            let t = std.num.clamp<f32>((u - us[k]) / (us[k + 1] - us[k]), 0.0, 1.0)
+            let s = t * 0.35 + t * t * (3.0 - 2.0 * t) * 0.65
+            return ys[k] + (ys[k + 1] - ys[k]) * s
+        }
+    }
+    ys[5]
+}
+
+/// Ground height at column `x` (y grows downward): two terraces on each side and the basin.
+/// From the top to the lake the ground never rises again, so poured water gets there.
+fn relief(x: f32, w: f32, h: f32) -> f32 {
+    let u = x / w
+    let ground = h * (if u < 0.57 {
+        curve(u, [0.0, 0.10, 0.20, 0.33, 0.43, 0.57], [0.585, 0.640, 0.652, 0.722, 0.732, 0.782])
+    } else if u > 0.80 {
+        curve(u, [0.80, 0.84, 0.88, 0.92, 0.96, 1.0], [0.782, 0.735, 0.714, 0.706, 0.668, 0.655])
+    } else {
+        0.782
+    })
+    // The basin: a deep parabola between 56% and 82% of the width.
+    let d = (u - 0.69) / 0.15
+    if std.f32.abs(d) >= 1.0 { return ground }
+    let edge = 1.0 - d * d
+    ground + h * 0.15 * edge * std.num.min<f32>(edge * 2.5, 1.0)
+}
+
+/// Builds the initial garden: relief, stones, lake, grass and plants of various ages.
+pub fn compose(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64, world_seed: u32) {
+    if w < 160 || h < 120 || g.len() < w * h * 4 || p.len() < MAX_NODES * STRIDE_LEN || s.len() < STATE { return }
+    let n = w * h
+    for i in 0..n * 4 { g[i] = 0 }
+    for i in 0..MAX_NODES * STRIDE_LEN { p[i] = 0.0 }
+    for i in 0..STATE { s[i] = 0 }
+    s[LUCK] = world_seed | 1
+    let (wf, hf) = (w.to_f32(), h.to_f32())
+    let level = (hf * 0.775).to_u64()
+    for x in 0..w {
+        let top = relief(x.to_f32(), wf, hf).to_u64()
+        let u = x.to_f32() / wf
+        let in_lake = std.f32.abs((u - 0.69) / 0.15) < 1.0
+        let rock = (hf * (0.90 - 0.025 * std.f32.sin(u * 13.0) - 0.012 * std.f32.sin(u * 41.0))).to_u64()
+        for y in 0..h {
+            let i = y * w + x
+            if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+                put(mut g, i, .Stone, 0)
+            } else if y >= top {
+                // The lake bed is stone, otherwise the soil drinks the whole lake.
+                if y >= rock || (in_lake && top + 3 > level && y < top + 4) {
+                    put(mut g, i, .Stone, 0)
+                } else {
+                    let moist = 45 + std.num.min<u64>((y - top) * 2, 80) + roll(mut s, 16).to_u64()
+                    put(mut g, i, .Soil, moist.to_u8())
+                }
+            } else if in_lake && y >= level + 6 {
+                put(mut g, i, .Water, roll(mut s, 2).to_u8())
+                s[TARGET] += 1
+            } else if in_lake && y >= level {
+                s[TARGET] += 1
+            }
+        }
+    }
+    // Stones by the water and scattered on the ground.
+    let landmarks: [f32; 5] = [0.578, 0.597, 0.828, 0.012, 0.975]
+    let rays: [i32; 5] = [6, 4, 6, 5, 9]
+    for k in 0..5u64 {
+        let x = landmarks[k] * wf
+        let y = relief(x, wf, hf) + rays[k].to_f32() * 0.35
+        paint(mut g, mut s, w, h, x.to_u64().to_i32(), y.to_u64().to_i32(), rays[k], 1)
+    }
+    s[WATER] = s[TARGET] * 7 / 8
+    // Old ground already starts with moss.
+    for i in 0..n { if g[i] == byte(.Soil) { g[n * 3 + i] = 250 } }
+    // Grass first, then the plants in three batches: some already open, others sprouting.
+    for _ in 0..w * 3 { sow_grass(mut g, mut p, mut s, w, h) }
+    // Well spaced, alternating tall and short plants.
+    let places: [f32; 14] = [0.030, 0.078, 0.126, 0.174, 0.222, 0.270, 0.318, 0.366, 0.414, 0.462, 0.512, 0.862, 0.915, 0.968]
+    let who: [u64; 14] = [1, 0, 4, 2, 1, 3, 5, 4, 1, 0, 2, 2, 1, 3]
+    for k in 0..14u64 {
+        plant_in(mut g, mut p, mut s, w, h, (places[k] * wf).to_u64(), who[k])
+    }
+    // Water lilies on the lake.
+    for u in [0.615f32, 0.675, 0.725, 0.775] { lily(mut p, mut s, (u * wf).to_u64(), level + 6) }
+    for _ in 0..620 {
+        let _ = grow(mut g, mut p, mut s, w, h)
+    }
+    // The garden opens already in bloom.
+    for k in 0..MAX_NODES {
+        if p[k * STRIDE_LEN + KIND] == 3.0 { p[k * STRIDE_LEN + SIZE] = 1.0 }
+    }
+    s[SPROUTS] = 0
+    s[BURNED] = 0
+    s[ERASED] = 0
+}
+
+/// Plants straight into the ground at column `x` (used to compose the scenery and in tests).
+pub fn plant_in(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64, x: u64, species: u64) {
+    for y in 2..h - 1 {
+        let i = y * w + x
+        let m = material(g[i])
+        if m == .Soil || m == .Compost {
+            // Removes any grass sitting where the root goes.
+            if g[i - w] == byte(.Plant) { put(mut g, i - w, .Air, 0) }
+            let _ = sprout(mut g, mut p, mut s, w, i - w, species, false, 18.0)
+            return
+        }
+        if m == .Water || m == .Stone { return }
+    }
+}
+
+/// Light of each cell, in 2 bytes: how much sky it sees and how much the fire lights it.
+/// `scratch` is a scratch buffer of `w * h / 8` bytes used to blur the fire's glow.
+pub fn light(g: [u8], w: u64, h: u64, mut l: [u8], mut scratch: [u8]) {
+    let (bw, bh) = (w / 4, h / 4)
+    if g.len() < w * h * 4 || l.len() < w * h * 2 || scratch.len() < bw * bh * 2 || bw < 3 || bh < 3 { return }
+    for i in 0..bw * bh { scratch[i] = 0 }
+    for x in 0..w {
+        let sky: i32 = 255
+        for y in 0..h {
+            let i = y * w + x
+            let cost: i32 = match material(g[i]) {
+                .Air => 0, .Plant => 1, .Seed => 2, .Water => 3, .Smoke => 3,
+                .Fire => 0, .Ash => 8, .Soil => 7, .Compost => 7, .Stone => 9, .Ember => 4,
+            }
+            // In the air the shadow fades gradually: light leaks in from the sides.
+            sky = if cost == 0 { std.num.min<i32>(sky + 3, 255) } else { std.num.max<i32>(sky - cost, 0) }
+            if y == 0 { sky = 255 }
+            l[i * 2] = sky.to_u8()
+            let heat: u64 = if g[i] == byte(.Fire) { 80 } else if g[i] == byte(.Ember) { 14 } else { 0 }
+            if heat > 0 && y / 4 < bh && x / 4 < bw {
+                let c = y / 4 * bw + x / 4
+                scratch[c] = std.num.min<u64>(scratch[c].to_u64() + heat, 255).to_u8()
+            }
+        }
+    }
+    // Three neighborhood blurs: the glow spreads over whatever is around.
+    for back in 0..5u64 {
+        let from = if back % 2 == 0 { 0 } else { bw * bh }
+        let to = bw * bh - from
+        for y in 0..bh {
+            for x in 0..bw {
+                let sum: u32 = 0
+                for d in 0..5u64 {
+                    let v = std.num.clamp<i64>(y.to_i64() + d.to_i64() - 2, 0, bh.to_i64() - 1).to_u64()
+                    let e = std.num.clamp<i64>(x.to_i64() + d.to_i64() - 2, 0, bw.to_i64() - 1).to_u64()
+                    sum += scratch[from + v * bw + x].to_u32() + scratch[from + y * bw + e].to_u32()
+                }
+                let center = scratch[from + y * bw + x].to_u32()
+                scratch[to + y * bw + x] = std.num.min<u32>(std.num.max<u32>(sum / 8, center * 4 / 5), 255).to_u8()
+            }
+        }
+    }
+    // Five passes (odd): the result ended up in the second half. Upscales while blending.
+    for y in 0..h {
+        let y0 = std.num.min<u64>(y / 4, bh - 2)
+        let fy = std.num.min<u64>(y - y0 * 4, 4).to_u32()
+        for x in 0..w {
+            let x0 = std.num.min<u64>(x / 4, bw - 2)
+            let fx = std.num.min<u64>(x - x0 * 4, 4).to_u32()
+            let c = bw * bh + y0 * bw + x0
+            let up = scratch[c].to_u32() * (4 - fx) + scratch[c + 1].to_u32() * fx
+            let low = scratch[c + bw].to_u32() * (4 - fx) + scratch[c + bw + 1].to_u32() * fx
+            l[(y * w + x) * 2 + 1] = ((up * (4 - fy) + low * fy) / 16).to_u8()
+        }
+    }
+}
+
+/// Fireflies: [x, y, vx, vy] each. They wander just above the ground.
+pub fn fireflies(g: [u8], mut v: [f32], mut s: [u32], w: u64, h: u64) {
+    if g.len() < w * h * 4 || s.len() < STATE || w < 40 || h < 40 { return }
+    for k in 0..v.len() / 4 {
+        let o = k * 4
+        if v[o] <= 1.0 || v[o] >= (w - 2).to_f32() || v[o + 1] <= 1.0 || v[o + 1] >= (h - 2).to_f32() {
+            v[o] = (2 + roll(mut s, (w - 4).to_u32())).to_f32()
+            v[o + 1] = (h / 2 + roll(mut s, (h / 5).to_u32()).to_u64()).to_f32()
+        }
+        let (x, y) = (v[o], v[o + 1])
+        v[o + 2] = v[o + 2] * 0.97 + (roll(mut s, 2001).to_f32() - 1000.0) * 0.000035
+        v[o + 3] = v[o + 3] * 0.97 + (roll(mut s, 2001).to_f32() - 1000.0) * 0.000035
+        // Getting close to the ground or water, they rise.
+        let background = std.num.min<u64>(y.to_u64() + 14, h - 1)
+        if g[background * w + x.to_u64()] != 0 && g[background * w + x.to_u64()] != byte(.Plant) { v[o + 3] -= 0.02 }
+        if y < (h * 2 / 5).to_f32() { v[o + 3] += 0.02 }
+        v[o] = x + v[o + 2]
+        v[o + 1] = y + v[o + 3]
+    }
+}
+
+// ---- JavaScript's front door: these only forward to the functions above ----
+
+@export("garden_step")
+pub fn x_step(mut g: [u8], mut p: [f32], mut s: [u32], w: u32, h: u32, sun: u32) { step(mut g, mut p, mut s, w.to_u64(), h.to_u64(), sun) }
+
+@export("garden_weather")
+pub fn x_weather(mut g: [u8], mut p: [f32], mut s: [u32], w: u32, h: u32, rain: u32) -> u32 { weather(mut g, mut p, mut s, w.to_u64(), h.to_u64(), rain) }
+
+@export("garden_paint")
+pub fn x_paint(mut g: [u8], mut s: [u32], w: u32, h: u32, cx: i32, cy: i32, radius: i32, what: u32) { paint(mut g, mut s, w.to_u64(), h.to_u64(), cx, cy, radius, what) }
+
+@export("garden_compose")
+pub fn x_compose(mut g: [u8], mut p: [f32], mut s: [u32], w: u32, h: u32, world_seed: u32) { compose(mut g, mut p, mut s, w.to_u64(), h.to_u64(), world_seed) }
+
+@export("garden_light")
+pub fn x_light(g: [u8], w: u32, h: u32, mut l: [u8], mut scratch: [u8]) { light(g, w.to_u64(), h.to_u64(), mut l, mut scratch) }
+
+@export("garden_fireflies")
+pub fn x_fireflies(g: [u8], mut v: [f32], mut s: [u32], w: u32, h: u32) { fireflies(g, mut v, mut s, w.to_u64(), h.to_u64()) }
+
+@export("garden_grow")
+pub fn x_grow(mut g: [u8], mut p: [f32], mut s: [u32], w: u32, h: u32) -> u32 { grow(mut g, mut p, mut s, w.to_u64(), h.to_u64()) }
+
+@export("garden_fields")
+pub fn x_fields(g: [u8], w: u32, h: u32, mut c: [u8], mut r: [u8]) { fields(g, w.to_u64(), h.to_u64(), mut c, mut r) }
+
+@export("garden_particles")
+pub fn x_particles(g: [u8], mut f: [f32], mut s: [u32], w: u32, h: u32) { particles(g, mut f, mut s, w.to_u64(), h.to_u64()) }
+
+@export("garden_look")
+pub fn x_look(g: [u8], p: [f32], w: u32, h: u32, x: u32, y: u32) -> u32 { look(g, p, w.to_u64(), h.to_u64(), x.to_u64(), y.to_u64()) }
+
+@export("garden_pieces")
+pub fn x_pieces(p: [f32], mut o: [f32]) -> u32 { pieces(p, mut o) }
+
+/// Anchor: the compiler only keeps in the .wasm what the root can reach.
+@export("garden_root")
+pub fn root(connect: u32) -> u32 {
+    if connect == 0x424c_4432 {
+        let g: [u8; 3] = [0; 3]
+        let l: [u8; 2] = [0; 2]
+        let r: [u8; 1] = [0]
+        let p: [f32; 4] = [0.0; 4]
+        let o: [f32; 12] = [0.0; 12]
+        let s: [u32; 12] = [0; 12]
+        x_step(mut g, mut p, mut s, 0, 0, 0)
+        x_paint(mut g, mut s, 0, 0, 0, 0, 0, 0)
+        x_compose(mut g, mut p, mut s, 0, 0, 0)
+        x_light(g, 0, 0, mut l, mut r)
+        x_fireflies(g, mut p, mut s, 0, 0)
+        x_fields(g, 0, 0, mut l, mut r)
+        x_particles(g, mut p, mut s, 0, 0)
+        let _ = x_look(g, p, 0, 0, 0, 0)
+        return x_weather(mut g, mut p, mut s, 0, 0, 0) + x_grow(mut g, mut p, mut s, 0, 0) + x_pieces(p, mut o) + MAX_NODES.to_u32() * STRIDE_LEN.to_u32()
+    }
+    MAX_NODES.to_u32() * STRIDE_LEN.to_u32()
+}

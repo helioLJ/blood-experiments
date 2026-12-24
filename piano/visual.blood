@@ -1,0 +1,279 @@
+/// What you see: where each key is, which notes are on screen and which just struck.
+namespace piano
+
+pub const KEYS: u64 = 88
+pub const WHITE: u64 = 52
+
+pub fn is_black(pitch: u64) -> bool {
+    let c = pitch % 12
+    c == 1 || c == 3 || c == 6 || c == 8 || c == 10
+}
+
+/// 88 records (left, width, black, pitch), with the keyboard going from 0 to 1.
+pub fn keyboard(mut output: [f32]) {
+    if output.len() < KEYS * 4 { return }
+    let w = 1.0 / WHITE.to_f32()
+    let white: u64 = 0
+    for k in 0..KEYS {
+        let pitch = k + 21
+        let o = k * 4
+        output[o + 2] = 0.0
+        output[o + 3] = pitch.to_f32()
+        if is_black(pitch) {
+            // Black keys do not sit exactly in the middle: C# and F# pull left, D# and A# right.
+            let c = pitch % 12
+            let detour: f32 = if c == 1 || c == 6 { -0.13 } else if c == 3 || c == 10 { 0.13 } else { 0.0 }
+            let lw = w * 0.6
+            output[o] = white.to_f32() * w - lw * 0.5 + detour * w
+            output[o + 1] = lw
+            output[o + 2] = 1.0
+        } else {
+            output[o] = white.to_f32() * w
+            output[o + 1] = w
+            white += 1
+        }
+    }
+}
+
+fn first_note(ag: [f32], t: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = ag[0].to_u64()
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if ag[NOTES + middle * STEP_NOTE] < t { lo = middle + 1 } else { hi = middle }
+    }
+    lo
+}
+
+/// Notes between `t - 0.2` and `t + lookahead`: (pitch, attack - t, release - t, force, voice, 0).
+pub fn visible_ones(ag: [f32], t: f32, lookahead: f32, mut output: [f32]) -> u32 {
+    if ag.len() < SCHEDULE { return 0 }
+    let total = ag[0].to_u64()
+    let n: u64 = 0
+    let i = first_note(ag, t - 20.0)
+    while i < total && (n + 1) * 6 <= output.len() {
+        let a = NOTES + i * STEP_NOTE
+        i += 1
+        if ag[a] > t + lookahead + 0.2 { break }
+        if ag[a] > t + lookahead { continue }
+        if ag[a + 1] < t - 0.2 { continue }
+        let o = n * 6
+        output[o] = ag[a + 2]
+        output[o + 1] = ag[a] - t
+        output[o + 2] = ag[a + 1] - t
+        output[o + 3] = ag[a + 3]
+        output[o + 4] = ag[a + 4]
+        output[o + 5] = 0.0
+        n += 1
+    }
+    n.to_u32()
+}
+
+/// For each key: (force if pressed now, voice + 1).
+pub fn keys(ag: [f32], t: f32, mut output: [f32]) {
+    if ag.len() < SCHEDULE || output.len() < KEYS * 2 { return }
+    for i in 0..KEYS * 2 { output[i] = 0.0 }
+    let total = ag[0].to_u64()
+    let i = first_note(ag, t - 20.0)
+    while i < total {
+        let a = NOTES + i * STEP_NOTE
+        i += 1
+        if ag[a] > t + 0.2 { break }
+        if ag[a] > t { continue }
+        if ag[a + 1] <= t { continue }
+        let k = ag[a + 2].to_u64() - 21
+        output[k * 2] = ag[a + 3]
+        output[k * 2 + 1] = ag[a + 4] + 1.0
+    }
+}
+
+/// Attacks in (t0, t1]: (pitch, force, voice). This is what emits sparks.
+pub fn impacts(ag: [f32], t0: f32, t1: f32, mut output: [f32]) -> u32 {
+    if ag.len() < SCHEDULE { return 0 }
+    let total = ag[0].to_u64()
+    let n: u64 = 0
+    let i = first_note(ag, t0 - 0.2)
+    while i < total && (n + 1) * 3 <= output.len() {
+        let a = NOTES + i * STEP_NOTE
+        i += 1
+        if ag[a] > t1 + 0.2 { break }
+        if ag[a] > t1 { continue }
+        if ag[a] <= t0 { continue }
+        output[n * 3] = ag[a + 2]
+        output[n * 3 + 1] = ag[a + 3]
+        output[n * 3 + 2] = ag[a + 4]
+        n += 1
+    }
+    n.to_u32()
+}
+
+// Sparks: (x, y, vx, vy, life, initial life, voice, size). x and y in keyboard widths,
+// y measured upward from the keys.
+pub const SPARKS: u64 = 2400
+pub const SPARK: u64 = 8
+
+/// Emits `count` sparks at x; returns the next free place in the ring buffer.
+/// Each one has direction, impulse, life and size drawn from independent seeds.
+pub fn sparks_birth(mut f: [f32], x: f32, force: f32, voice: f32, count: u32, beginning: u32) -> u32 {
+    if f.len() < SPARKS * SPARK { return 0 }
+    let i = beginning.to_u64() % SPARKS
+    for q in 0..std.num.min<u64>(count.to_u64(), 200) {
+        let seed_val = (i * 4099 + q * 131071 + beginning.to_u64() * 7919 + (x * 99991.0).to_u64()) * 8
+        let ang = luck(seed_val) * 1.3
+        // Squared: many slow ones, a few shooting out.
+        let draw = std.f32.abs(luck(seed_val + 1))
+        let v = (0.015 + 0.26 * draw * draw) * (0.4 + force)
+        let o = i * SPARK
+        f[o] = x + luck(seed_val + 2) * 0.006
+        f[o + 1] = 0.001 + std.f32.abs(luck(seed_val + 5)) * 0.006
+        f[o + 2] = std.f32.sin(ang) * v
+        f[o + 3] = std.f32.cos(ang) * v
+        let life = 0.18 + 1.3 * std.f32.abs(luck(seed_val + 3)) * std.f32.abs(luck(seed_val + 6)) * (0.5 + force)
+        f[o + 4] = life
+        f[o + 5] = life
+        f[o + 6] = voice
+        f[o + 7] = 0.3 + std.f32.abs(luck(seed_val + 4)) * (0.5 + force * 1.6)
+        i = (i + 1) % SPARKS
+    }
+    i.to_u32()
+}
+
+pub fn sparks_step(mut f: [f32], dt: f32, t: f32) {
+    if f.len() < SPARKS * SPARK { return }
+    let drag = std.f32.exp(-1.7 * dt)
+    for i in 0..SPARKS {
+        let o = i * SPARK
+        if f[o + 4] <= 0.0 { continue }
+        // Each spark's own breeze, with gravity pulling down.
+        let wind = std.f32.sin(f[o + 1] * 41.0 + t * 2.7 + f[o + 7] * 23.0 + i.to_f32()) * 0.09
+        f[o + 2] = f[o + 2] * drag + wind * dt
+        f[o + 3] = f[o + 3] * drag - (0.07 + 0.03 * f[o + 7]) * dt
+        f[o] += f[o + 2] * dt
+        f[o + 1] += f[o + 3] * dt
+        f[o + 4] -= dt
+        if f[o + 1] < 0.0 { f[o + 4] = 0.0 }
+    }
+}
+
+/// Middle of the key, with the keyboard going from 0 to 1.
+pub fn center(pitch: u64) -> f32 {
+    let w = 1.0 / WHITE.to_f32()
+    let white: u64 = 0
+    for a in 21..pitch {
+        if !is_black(a) { white += 1 }
+    }
+    if !is_black(pitch) { return (white.to_f32() + 0.5) * w }
+    let c = pitch % 12
+    let detour: f32 = if c == 1 || c == 6 { -0.13 } else if c == 3 || c == 10 { 0.13 } else { 0.0 }
+    (white.to_f32() + detour) * w
+}
+
+/// Keyboard range the music uses between `t0` and `t1`: (leftmost key, rightmost key).
+/// This is where the camera points. `voice_until` limits the voices (MELODY = melody only).
+pub fn band(ag: [f32], t0: f32, t1: f32, voice_until: f32, mut output: [f32]) -> u32 {
+    if ag.len() < SCHEDULE || output.len() < 2 { return 0 }
+    let total = ag[0].to_u64()
+    let (smallest, largest): (f32, f32) = (1.0, 0.0)
+    let i = first_note(ag, t0 - 12.0)
+    while i < total {
+        let a = NOTES + i * STEP_NOTE
+        i += 1
+        if ag[a] > t1 + 0.2 { break }
+        if ag[a] > t1 || ag[a + 1] < t0 || ag[a + 4] > voice_until { continue }
+        let x = center(ag[a + 2].to_u64())
+        smallest = std.f32.min(smallest, x)
+        largest = std.f32.max(largest, x)
+    }
+    if largest < smallest { return 0 }
+    output[0] = smallest
+    output[1] = largest
+    1
+}
+
+/// Slope at a point with a step `a` before and `b` after (Fritsch-Carlson):
+/// zero if the pitch repeats or turns, so the curve never overshoots the note.
+fn tilt(a: f32, b: f32) -> f32 { if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) } }
+
+/// Monotonic interpolation from `p1` to `p2`; `p0` and `p3` are the neighbors.
+pub fn curve(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let d = p2 - p1
+    let m1 = tilt(p1 - p0, d)
+    let m2 = tilt(d, p3 - p2)
+    p1 + m1 * u + (3.0 * d - 2.0 * m1 - m2) * u * u + (m1 + m2 - 2.0 * d) * u * u * u
+}
+
+const CHUNKS: u64 = 10
+const PHRASE_MAX: f32 = 1.5
+/// A bit more than a tone (one and a half white keys), as a fraction of the keyboard width.
+const JUMP: f32 = 0.03
+/// Two octaves: a jump like this, with no time to breathe, becomes a scratch across the screen.
+const CROSSING: f32 = 0.26
+
+/// The melody's ribbon of light: stretches (x0, t0, x1, t1, force0, force1) joining the sung
+/// notes of the same phrase with a smooth curve. Times relative to `t`.
+pub fn ribbon(ag: [f32], t: f32, lookahead: f32, mut output: [f32]) -> u32 {
+    if ag.len() < SCHEDULE { return 0 }
+    let total = ag[0].to_u64()
+    // Four sung notes in a row: draws the middle stretch.
+    let x: [f32; 4] = [0.0; 4]
+    let q: [f32; 4] = [0.0; 4]
+    let v: [f32; 4] = [0.0; 4]
+    let has: u64 = 0
+    let n: u64 = 0
+    let i = first_note(ag, t - 4.0)
+    while i < total {
+        let a = NOTES + i * STEP_NOTE
+        i += 1
+        if ag[a + 4] != MELODY { continue }
+        for k in 0..3u64 {
+            x[k] = x[k + 1]
+            q[k] = q[k + 1]
+            v[k] = v[k + 1]
+        }
+        x[3] = center(ag[a + 2].to_u64())
+        q[3] = ag[a] - t
+        v[3] = ag[a + 3]
+        has += 1
+        // Fast and back and forth (a broken chord), the ribbon becomes a staircase: better to cut it.
+        let d = x[2] - x[1]
+        let back = (x[1] - x[0]) * d < 0.0 || d * (x[3] - x[2]) < 0.0
+        let jump = back && d * d > JUMP * JUMP && q[2] - q[1] < 0.2
+            || d * d > CROSSING * CROSSING && q[2] - q[1] < 0.4
+        if has >= 3 && !jump && q[2] - q[1] < PHRASE_MAX && q[2] > -0.1 && q[1] < lookahead {
+            let p0 = if has >= 4 && q[1] - q[0] < PHRASE_MAX { x[0] } else { x[1] }
+            let p3 = if q[3] - q[2] < PHRASE_MAX { x[3] } else { x[2] }
+            for k in 0..CHUNKS {
+                if (n + 1) * 6 > output.len() { return n.to_u32() }
+                let u0 = k.to_f32() / CHUNKS.to_f32()
+                let u1 = (k + 1).to_f32() / CHUNKS.to_f32()
+                let o = n * 6
+                output[o] = curve(p0, x[1], x[2], p3, u0)
+                output[o + 1] = q[1] + (q[2] - q[1]) * u0
+                output[o + 2] = curve(p0, x[1], x[2], p3, u1)
+                output[o + 3] = q[1] + (q[2] - q[1]) * u1
+                output[o + 4] = v[1] + (v[2] - v[1]) * u0
+                output[o + 5] = v[1] + (v[2] - v[1]) * u1
+                n += 1
+            }
+        }
+        if q[1] > lookahead && has >= 3 { break }
+    }
+    n.to_u32()
+}
+
+/// The next sung note that attacks at `t` or later: (attack, pitch, release).
+pub fn next_one_melody(ag: [f32], t: f32, mut output: [f32]) -> u32 {
+    if ag.len() < SCHEDULE || output.len() < 3 { return 0 }
+    let total = ag[0].to_u64()
+    let i = first_note(ag, t - 0.1)
+    while i < total {
+        let a = NOTES + i * STEP_NOTE
+        i += 1
+        if ag[a + 4] != MELODY || ag[a] < t { continue }
+        output[0] = ag[a]
+        output[1] = ag[a + 2]
+        output[2] = ag[a + 1]
+        return 1
+    }
+    0
+}

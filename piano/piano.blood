@@ -1,0 +1,122 @@
+/// `piano`: a Beethoven concert played and drawn by Blood.
+///
+/// - `score.blood`   binary score -> schedule with expression
+/// - `player.blood`  the clock that triggers the keys
+/// - `synth.blood`   the piano (partials, hammer, damper, pedal)
+/// - `room.blood`    reverb and limiter
+/// - `visual.blood`  keyboard, notes on screen, sparks
+/// - `smoke.blood`   the luminous fluid
+///
+/// JavaScript owns the memory: it lends slices on each call.
+namespace piano
+
+// Doors for JavaScript. The logic lives in the other files, where the tests can reach it.
+
+@export("piano_schedule_size")
+pub fn js_schedule_size() -> u32 { schedule_size() }
+
+@export("piano_arrange")
+pub fn js_arrange(d: [u8], mut ag: [f32]) -> u32 { arrange(d, mut ag) }
+
+@export("piano_state_size")
+pub fn js_state_size() -> u32 { state_size() }
+
+@export("piano_prepare")
+pub fn js_prepare(mut s: [f32], sr: f32) { prepare(mut s, sr) }
+
+@export("piano_key")
+pub fn js_key(mut s: [f32], pitch: u32, force: f32) { key(mut s, pitch, force) }
+
+@export("piano_loose")
+pub fn js_loose(mut s: [f32], pitch: u32) { loose(mut s, pitch) }
+
+@export("piano_pedal_alive")
+pub fn js_pedal_alive(mut s: [f32], down: u32) { pedal_alive(mut s, down) }
+
+@export("piano_position")
+pub fn js_position(s: [f32]) -> f32 { position(s) }
+
+@export("piano_sounding")
+pub fn js_sounding(s: [f32]) -> u32 { sounding(s) }
+
+@export("piano_seek")
+pub fn js_seek(mut s: [f32], ag: [f32], t: f32) { seek(mut s, ag, t) }
+
+@export("piano_silence")
+pub fn js_silence(mut s: [f32]) { silence(mut s) }
+
+@export("piano_block")
+pub fn js_block(mut s: [f32], ag: [f32], playing: u32, speed: f32, mut left: [f32], mut dir: [f32]) { block(mut s, ag, playing, speed, mut left, mut dir) }
+
+@export("piano_keyboard")
+pub fn js_keyboard(mut output: [f32]) { keyboard(mut output) }
+
+@export("piano_visible_ones")
+pub fn js_visible_ones(ag: [f32], t: f32, lookahead: f32, mut output: [f32]) -> u32 { visible_ones(ag, t, lookahead, mut output) }
+
+@export("piano_keys")
+pub fn js_keys(ag: [f32], t: f32, mut output: [f32]) { keys(ag, t, mut output) }
+
+@export("piano_impacts")
+pub fn js_impacts(ag: [f32], t0: f32, t1: f32, mut output: [f32]) -> u32 { impacts(ag, t0, t1, mut output) }
+
+@export("piano_sparks_birth")
+pub fn js_sparks_birth(mut f: [f32], x: f32, force: f32, voice: f32, count: u32, beginning: u32) -> u32 { sparks_birth(mut f, x, force, voice, count, beginning) }
+
+@export("piano_sparks_step")
+pub fn js_sparks_step(mut f: [f32], dt: f32, t: f32) { sparks_step(mut f, dt, t) }
+
+@export("piano_smoke_size")
+pub fn js_smoke_size() -> u32 { smoke_size() }
+
+@export("piano_smoke_blow")
+pub fn js_smoke_blow(mut c: [f32], x: f32, force: f32, r: f32, g: f32, b: f32) { smoke_blow(mut c, x, force, r, g, b) }
+
+@export("piano_smoke_step")
+pub fn js_smoke_step(mut c: [f32], dt: f32, t: f32) { smoke_step(mut c, dt, t) }
+
+@export("piano_smoke_develop")
+pub fn js_smoke_develop(c: [f32], mut rgba: [u8]) { smoke_develop(c, mut rgba) }
+
+@export("piano_teach")
+pub fn js_teach(mut s: [f32], on: u32, limit: f32) { teach(mut s, on, limit) }
+
+@export("piano_band")
+pub fn js_band(ag: [f32], t0: f32, t1: f32, voice_until: f32, mut output: [f32]) -> u32 { band(ag, t0, t1, voice_until, mut output) }
+
+@export("piano_ribbon")
+pub fn js_ribbon(ag: [f32], t: f32, lookahead: f32, mut output: [f32]) -> u32 { ribbon(ag, t, lookahead, mut output) }
+
+@export("piano_next_one_melody")
+pub fn js_next_one_melody(ag: [f32], t: f32, mut output: [f32]) -> u32 { next_one_melody(ag, t, mut output) }
+
+/// Anchor: the compiler only keeps in the .wasm what the root can reach.
+@export("piano_root")
+pub fn root(connect: u32) -> u32 {
+    if connect == 0x424c_4431 {
+        let f: [f32; 4] = [0.0; 4]
+        let d: [u8; 4] = [0; 4]
+        let l: [f32; 1] = [0.0]
+        let r: [f32; 1] = [0.0]
+        let n = js_arrange(d, mut f) + js_schedule_size() + js_state_size() + js_smoke_size()
+        js_prepare(mut f, 1.0)
+        js_key(mut f, 60, 1.0)
+        js_loose(mut f, 60)
+        js_pedal_alive(mut f, 0)
+        js_seek(mut f, l, 0.0)
+        js_silence(mut f)
+        let e: [f32; 1] = [0.0]
+        js_block(mut f, l, 1, 1.0, mut r, mut e)
+        js_keyboard(mut f)
+        js_keys(l, 0.0, mut f)
+        js_teach(mut f, 0, 0.0)
+        let extra = js_band(l, 0.0, 0.0, 0.0, mut f) + js_ribbon(l, 0.0, 0.0, mut f) + js_next_one_melody(l, 0.0, mut f)
+        js_smoke_blow(mut f, 0.0, 0.0, 0.0, 0.0, 0.0)
+        js_smoke_step(mut f, 0.0, 0.0)
+        js_smoke_develop(f, mut d)
+        js_sparks_step(mut f, 0.0, 0.0)
+        return n + extra + js_sounding(f) + js_position(f).to_u32() + js_visible_ones(l, 0.0, 0.0, mut f) + js_impacts(l, 0.0, 0.0, mut f)
+            + js_sparks_birth(mut f, 0.0, 0.0, 0.0, 0, 0)
+    }
+    0
+}

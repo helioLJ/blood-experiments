@@ -1,0 +1,246 @@
+/// From score to concert: reads the binary from `tools/convert.py` and returns the schedule,
+/// already with the expression a mechanical MIDI lacks (rubato, voicing, pedal).
+namespace piano
+
+// Layout of the schedule (an f32 slice lent by JavaScript):
+//   [0] notes  [1] events  [2] duration in seconds  [3] piece gain
+pub const MAX_NOTES: u64 = 6000
+pub const NOTES: u64 = 8                       // on, off, pitch, force, voice, free
+pub const STEP_NOTE: u64 = 6
+pub const EVENTS: u64 = NOTES + MAX_NOTES * STEP_NOTE   // time, kind, pitch, force
+pub const MAX_EVENTS: u64 = MAX_NOTES * 4
+pub const SCHEDULE: u64 = EVENTS + MAX_EVENTS * 4
+
+/// The order of the kinds matters: at the same instant, release comes before play.
+pub const EV_LOOSE: f32 = 0.0
+pub const EV_PEDAL_RISE: f32 = 1.0
+pub const EV_PEDAL_DOWN: f32 = 2.0
+pub const EV_PLAY: f32 = 3.0
+/// Melody attack: in "teach me" mode, the person plays it.
+pub const EV_PLAY_MELODY: f32 = 4.0
+
+pub const MELODY: f32 = 0.0
+pub const RIGHT: f32 = 1.0
+pub const LEFT: f32 = 2.0
+
+const TPQ: u64 = 96
+const BEGINNING: f32 = 0.6
+const HEADER: u64 = 18
+
+pub fn schedule_size() -> u32 { SCHEDULE.to_u32() }
+
+fn le16(d: [u8], i: u64) -> u64 { d[i].to_u64() + d[i + 1].to_u64() * 256 }
+fn le32(d: [u8], i: u64) -> u64 { le16(d, i) + le16(d, i + 2) * 65536 }
+
+/// Shuffles the bits of an index. Without this, neighboring indices give aligned values
+/// (the sparks drew dotted rings).
+fn blend(i: u64) -> u64 {
+    let h = (i % 4294967296 * 2654435761 + 374761393) % 4294967296
+    h = h ^ (h >> 15)
+    h = h * 2246822519 % 4294967296
+    h = h ^ (h >> 13)
+    h = h * 3266489917 % 4294967296
+    h ^ (h >> 16)
+}
+
+/// Deterministic noise in [-1, 1]: the same piece sounds the same every time.
+pub fn luck(i: u64) -> f32 {
+    (blend(i) / 256).to_f32() / 8388608.0 - 1.0
+}
+
+/// Tempo (bpm) written at the mark, interpolated between its neighbors.
+fn pace(d: [u8], marks: u64, tick: u64) -> f32 {
+    let base = HEADER
+    let before: u64 = 0
+    for k in 0..marks {
+        if le32(d, base + k * 6) > tick { break }
+        before = k
+    }
+    let t0 = le32(d, base + before * 6)
+    let v0 = le16(d, base + before * 6 + 4).to_f32() * 0.1
+    if before + 1 >= marks || tick <= t0 { return v0 }
+    let t1 = le32(d, base + (before + 1) * 6)
+    let v1 = le16(d, base + (before + 1) * 6 + 4).to_f32() * 0.1
+    if t1 <= t0 { return v1 }
+    v0 + (v1 - v0) * (tick - t0).to_f32() / (t1 - t0).to_f32()
+}
+
+/// Rubato: the phrase starts slowly, flows in the middle and breathes at the end.
+fn arc(tick: u64, phrase: u64) -> f32 {
+    std.f32.sin((tick % phrase).to_f32() / phrase.to_f32() * std.f32.PI)
+}
+
+/// The crescendo a phrase asks for: each phrase grows and recedes, inside a larger arc
+/// of four phrases. This is what a constant-velocity MIDI lacks.
+pub fn phrasing(tick: u64, phrase: u64) -> f32 {
+    (0.74 + 0.36 * arc(tick, phrase)) * (0.82 + 0.3 * arc(tick, phrase * 4))
+}
+
+struct Score {
+    notes: u64
+    marks: u64
+    measure: u64
+    pickup: u64
+    pedal: u64
+    flags: u64
+    rubato: f32
+    phrase: u64
+    base: u64 // where the note records start
+    end: u64  // tick of the last attack
+}
+
+/// Seconds per tick at this point, with rubato and the final ritardando.
+fn pulse(d: [u8], p: Score, tick: u64) -> f32 {
+    let factor = 1.0 + p.rubato * (arc(tick, p.phrase) - 0.64)
+    let tail = p.measure * 3
+    if p.end > tail && tick + tail > p.end {
+        let x = std.f32.min((tick + tail - p.end).to_f32() / tail.to_f32(), 1.0)
+        factor *= 1.0 - 0.34 * x * x
+    }
+    60.0 / (pace(d, p.marks, tick) * factor * TPQ.to_f32())
+}
+
+fn event(mut ag: [f32], n: u64, t: f32, kind: f32, pitch: f32, force: f32) -> u64 {
+    if n >= MAX_EVENTS { return n }
+    // Sorted insertion from back to front: the list arrives almost in order.
+    let i = n
+    while i > 0 {
+        let j = EVENTS + (i - 1) * 4
+        if ag[j] < t || (ag[j] == t && ag[j + 1] <= kind) { break }
+        for c in 0..4u64 { ag[j + 4 + c] = ag[j + c] }
+        i -= 1
+    }
+    let k = EVENTS + i * 4
+    ag[k] = t
+    ag[k + 1] = kind
+    ag[k + 2] = pitch
+    ag[k + 3] = force
+    n + 1
+}
+
+/// Builds the schedule. Returns the number of notes (0 when the data is no good).
+pub fn arrange(d: [u8], mut ag: [f32]) -> u32 {
+    if d.len() < HEADER || ag.len() < SCHEDULE { return 0 }
+    if d[0] != 80u8 || d[1] != 78u8 || d[2] != 79u8 || d[3] != 49u8 { return 0 }
+    let marks = le16(d, 6)
+    let total = le16(d, 4)
+    let base = HEADER + marks * 6
+    if total == 0 || total > MAX_NOTES || d.len() < base + total * 9 { return 0 }
+    let p = Score {
+        notes: total,
+        marks: marks,
+        measure: le16(d, 8),
+        pickup: le16(d, 10),
+        pedal: d[12].to_u64(),
+        flags: d[13].to_u64(),
+        rubato: d[14].to_f32() * 0.001,
+        phrase: le16(d, 8) * d[15].to_u64(),
+        base: base,
+        end: le32(d, base + (total - 1) * 9),
+    }
+
+    let last: [u32; 128] = [0; 128] // index + 1 of the last note at each pitch
+    let n: u64 = 0
+    let tick: u64 = 0
+    let time: f32 = BEGINNING
+    for i in 0..p.notes {
+        let r = p.base + i * 9
+        let at = le32(d, r)
+        let dur = le16(d, r + 4)
+        let pitch = d[r + 6].to_u64()
+        let hand = d[r + 8].to_u64()
+        // Walks the clock up to the attack, in steps of one sixteenth note.
+        while tick < at {
+            let step = std.num.min<u64>(at - tick, 24)
+            time += step.to_f32() * pulse(d, p, tick)
+            tick += step
+        }
+        let spt = pulse(d, p, tick)
+
+        // Voice: the highest note of the right hand sings; with triplets, only the long ones.
+        let top = i + 1 >= p.notes || le32(d, r + 9) != at || d[r + 17].to_u64() != hand
+        let long = dur >= 72 || at % TPQ == 72
+        let voice = if hand == 1 { LEFT } else if top && (p.flags % 2 == 0 || long) { MELODY } else { RIGHT }
+
+        // Chord: how many notes attack together.
+        let joints: u64 = 1
+        let k = i
+        while k > 0 && le32(d, p.base + (k - 1) * 9) == at { joints += 1; k -= 1 }
+        k = i + 1
+        while k < p.notes && le32(d, p.base + k * 9) == at { joints += 1; k += 1 }
+
+        let in_measure = (at + p.measure - p.pickup) % p.measure
+        let accent = if in_measure == 0 { 1.08 } else if in_measure % TPQ == 0 { 1.02 } else { 0.96 }
+        let weight = if voice == MELODY { 1.22 } else if voice == LEFT { 0.84 } else { 0.82 }
+        let force = d[r + 7].to_f32() / 255.0 * weight * accent * phrasing(at, p.phrase) * (1.0 + 0.04 * luck(i))
+        if p.flags / 2 % 2 == 1 && joints >= 4 && dur <= 60 { force *= 1.4 }
+        force = std.f32.clamp(force, 0.08, 1.0)
+
+        let connect = time + 0.004 * luck(i + 7919) - (if voice == MELODY { 0.012 } else { 0.0 })
+        let loose = connect + std.f32.max(dur.to_f32() * spt * (if voice == MELODY { 1.02 } else { 0.96 }), 0.06)
+
+        // The same key cannot be pressed twice: the previous one is released first.
+        let ant = last[pitch].to_u64()
+        if ant > 0 {
+            let a = NOTES + (ant - 1) * STEP_NOTE
+            if connect - ag[a] < 0.03 {
+                // Unison between the hands: a single key, with the greater force.
+                ag[a + 1] = std.f32.max(ag[a + 1], loose)
+                ag[a + 3] = std.f32.max(ag[a + 3], force)
+                continue
+            }
+            ag[a + 1] = std.f32.min(ag[a + 1], connect - 0.015)
+        }
+        let a = NOTES + n * STEP_NOTE
+        ag[a] = connect
+        ag[a + 1] = loose
+        ag[a + 2] = pitch.to_f32()
+        ag[a + 3] = force
+        ag[a + 4] = voice
+        ag[a + 5] = 0.0
+        n += 1
+        last[pitch] = n.to_u32()
+    }
+
+    // Second pass: key and pedal events.
+    let ne: u64 = 0
+    let last_low: f32 = -1.0
+    let end: f32 = 0.0
+    let measure_s = p.measure.to_f32() * pulse(d, p, 0)
+    if p.pedal == 1 { ne = event(mut ag, ne, 0.0, EV_PEDAL_DOWN, 0.0, 0.0) }
+    for i in 0..n {
+        let a = NOTES + i * STEP_NOTE
+        let (connect, loose, pitch, force, voice) = (ag[a], ag[a + 1], ag[a + 2], ag[a + 3], ag[a + 4])
+        ne = event(mut ag, ne, connect, if voice == MELODY { EV_PLAY_MELODY } else { EV_PLAY }, pitch, force)
+        ne = event(mut ag, ne, loose, EV_LOOSE, pitch, 0.0)
+        end = std.f32.max(end, loose)
+        if voice != LEFT || connect - last_low < 0.09 { continue }
+        if p.pedal == 1 {
+            // Syncopated pedal: lifts right after the new bass and goes down again.
+            ne = event(mut ag, ne, connect + 0.01, EV_PEDAL_RISE, 0.0, 0.0)
+            ne = event(mut ag, ne, connect + 0.06, EV_PEDAL_DOWN, 0.0, 0.0)
+            last_low = connect
+        } else if p.pedal == 2 {
+            // One pedal per measure, when an arpeggio starts in the bass.
+            if pitch < 50.0 && loose - connect < measure_s * 0.7 && connect - last_low > measure_s * 0.8 {
+                ne = event(mut ag, ne, connect + 0.01, EV_PEDAL_DOWN, 0.0, 0.0)
+                ne = event(mut ag, ne, connect + measure_s * 0.86, EV_PEDAL_RISE, 0.0, 0.0)
+                last_low = connect
+            }
+        } else if p.pedal == 3 {
+            // Only on strong chords and long basses: the rest stays crisp.
+            if force > 0.72 || loose - connect > 0.7 {
+                let until = std.f32.min(loose + 0.05, connect + 1.2)
+                ne = event(mut ag, ne, connect + 0.01, EV_PEDAL_DOWN, 0.0, 0.0)
+                ne = event(mut ag, ne, until, EV_PEDAL_RISE, 0.0, 0.0)
+                last_low = connect
+            }
+        }
+    }
+    ne = event(mut ag, ne, end + 1.5, EV_PEDAL_RISE, 0.0, 0.0)
+    ag[0] = n.to_f32()
+    ag[1] = ne.to_f32()
+    ag[2] = end + 1.5
+    ag[3] = le16(d, 16).to_f32() * 0.01
+    n.to_u32()
+}

@@ -1,0 +1,8 @@
+/// `garden`: a falling-sand garden, compiled to WebAssembly. No access to the outside world.
+Package {
+    name: "garden"
+    toolchain: "0.0.20"
+    entry: "garden.root"
+    caps: []
+    ffi: Ffi { symbols: ["garden_*"] }
+}

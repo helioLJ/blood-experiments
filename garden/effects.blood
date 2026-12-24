@@ -1,0 +1,233 @@
+/// Helps the renderer and the page understand the grid: smooth fields (so water looks like
+/// water and soil has no stair steps), fire sparks, and the caption for what is under the mouse.
+namespace garden
+
+pub const MAX_SPARKS: u64 = 2200
+const F: u64 = 6   // x, y, vx, vy, life, kind (1 flame, 2 ember, 3 smoke, 4 splash)
+
+@inline
+fn is_solid(b: u8) -> bool {
+    match material(b) { .Stone => true, .Soil => true, .Compost => true, .Ash => true, _ => false }
+}
+
+/// Two blurred fields, one byte each per cell: [ground, water]. The GPU cuts at the
+/// midpoint (half = edge) and gets a smooth line, like drops merging.
+pub fn fields(g: [u8], w: u64, h: u64, mut c: [u8], mut r: [u8]) {
+    let n = w * h
+    if w < 8 || h < 8 || g.len() < n * 4 || c.len() < n * 2 || r.len() < n * 2 { return }
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let b = g[i]
+            let (ground, water): (u8, u8) = if b == byte(.Water) {
+                // Falling drops are left out: they are drawn thin, like a curtain of droplets.
+                let falling = y + 2 < h && (empty(g[i + w]) || empty(g[i + w * 2]))
+                (0, if falling { 0 } else { 255 })
+            } else if is_solid(b) && (y + 1 >= h || !empty(g[i + w])) {
+                // Ground touching water counts as water, so no gap is left.
+                let wet = x > 0 && x + 1 < w && y > 0 && (g[i - 1] == byte(.Water) || g[i + 1] == byte(.Water) || g[i - w] == byte(.Water))
+                (255, if wet { 255 } else { 0 })
+            } else {
+                // A loose grain in the air does not count: it is drawn as a grain.
+                (0, 0)
+            }
+            c[i * 2] = ground
+            c[i * 2 + 1] = water
+            r[i * 2] = ground
+            r[i * 2 + 1] = water
+        }
+    }
+    // A 1 2 3 2 1 blur, horizontal and then vertical.
+    for y in 0..h {
+        for x in 2..w - 2 {
+            let i = (y * w + x) * 2
+            for k in 0..2u64 {
+                let sum = c[i + k - 4].to_u32() + 2 * c[i + k - 2].to_u32() + 3 * c[i + k].to_u32() + 2 * c[i + k + 2].to_u32() + c[i + k + 4].to_u32()
+                r[i + k] = (sum / 9).to_u8()
+            }
+        }
+    }
+    let l = w * 2
+    for y in 2..h - 2 {
+        for x in 0..l {
+            let i = y * l + x
+            let sum = r[i - 2 * l].to_u32() + 2 * r[i - l].to_u32() + 3 * r[i].to_u32() + 2 * r[i + l].to_u32() + r[i + 2 * l].to_u32()
+            c[i] = (sum / 9).to_u8()
+        }
+    }
+    // The stone frame is not shown: the edge repeats the cell just inside.
+    for y in 0..h {
+        let v = std.num.clamp<u64>(y, 2, h - 3)
+        for x in [0u64, 1, w - 2, w - 1] {
+            let e = std.num.clamp<u64>(x, 2, w - 3)
+            c[(y * w + x) * 2] = c[(v * w + e) * 2]
+            c[(y * w + x) * 2 + 1] = c[(v * w + e) * 2 + 1]
+        }
+    }
+    for x in 0..w {
+        for y in 0..2u64 {
+            c[(y * w + x) * 2] = c[(2 * w + x) * 2]
+            c[(y * w + x) * 2 + 1] = c[(2 * w + x) * 2 + 1]
+        }
+    }
+}
+
+/// -1.0 to 1.0.
+@inline
+fn loose(mut s: [u32]) -> f32 { roll(mut s, 2001).to_f32() * 0.001 - 1.0 }
+
+fn birth(mut f: [f32], mut s: [u32], x: f32, y: f32, vx: f32, vy: f32, kind: f32) {
+    let k = s[SPARK].to_u64() % MAX_SPARKS
+    s[SPARK] = ((k + 1) % MAX_SPARKS).to_u32()
+    let o = k * F
+    f[o] = x
+    f[o + 1] = y
+    f[o + 2] = vx
+    f[o + 3] = vy
+    f[o + 4] = 1.0
+    f[o + 5] = kind
+}
+
+/// THE BLAZE is a heat field at half the grid's resolution (`q`, one byte per 2x2
+/// cell). On every step heat RISES one cell, mixes with its sides and cools a little.
+/// Where there is fire, the source is relit. Neighboring flames merge into one tongue by themselves.
+pub fn heat(g: [u8], mut q: [u8], mut s: [u32], w: u64, h: u64) {
+    let (hw, hh) = (w / 2, h / 2)
+    if w < 8 || h < 8 || g.len() < w * h * 4 || q.len() < hw * hh || s.len() < STATE { return }
+    let tick = s[TICK].to_u64()
+    // Top to bottom: each row reads the one below while it still holds the previous step.
+    for y in 0..hh - 1 {
+        for x in 1..hw - 1 {
+            let b = (y + 1) * hw + x
+            let (left, middle, dir) = (q[b - 1].to_u32(), q[b].to_u32(), q[b + 1].to_u32())
+            if left + middle + dir == 0 { q[y * hw + x] = 0; continue }
+            let wind = q[b - 1 + roll(mut s, 3).to_u64()].to_u32()
+            // Mixes with the sides, but a narrow source (a blade of grass) still makes a tongue.
+            let v = std.num.max<u32>((2 * wind + left + dir) / 4, wind * 15 / 16)
+            // Bands that cool faster separate the tongues and vary their size.
+            let cool = 2 + roll(mut s, 10) + (if (x + tick / 14) % 13 < 5 { 9u32 } else { 0 })
+            q[y * hw + x] = (if v > cool { v - cool } else { 0 }).to_u8()
+        }
+    }
+    for x in 0..hw { q[(hh - 1) * hw + x] = 0 }
+    for y in 2..h - 4 {
+        for x in 2..w - 2 {
+            let i = y * w + x
+            let source: u32 = match material(g[i]) {
+                // Fire without fuel is just a spark: it gives little heat.
+                .Fire => if g[w * h + i] < IN_FUEL { 75 } else { 180 + roll(mut s, 76) },
+                // Charcoal still gives off small tongues, so the fire does not vanish behind its front.
+                .Ember => if roll(mut s, 1000) < 15 { 110 + roll(mut s, 60) } else { 0 },
+                _ => 0,
+            }
+            // The source is slightly wider than the cell: neighbors join into one blaze.
+            let c = y / 2 * hw + x / 2
+            if source > q[c].to_u32() { q[c] = source.to_u8() }
+            for v in [c - 1, c + 1] {
+                if source * 3 / 4 > q[v].to_u32() { q[v] = (source * 3 / 4).to_u8() }
+            }
+        }
+    }
+}
+
+@export("garden_heat")
+pub fn x_heat(g: [u8], mut q: [u8], mut s: [u32], w: u32, h: u32) { heat(g, mut q, mut s, w.to_u64(), h.to_u64()) }
+
+/// Moves the sparks and emits new ones where there is fire, charcoal or water landing.
+pub fn particles(g: [u8], mut f: [f32], mut s: [u32], w: u64, h: u64) {
+    if w < 8 || h < 8 || g.len() < w * h * 4 || f.len() < MAX_SPARKS * F || s.len() < STATE { return }
+    for k in 0..MAX_SPARKS {
+        let o = k * F
+        if f[o + 4] <= 0.0 { continue }
+        match f[o + 5].to_u64() {
+            1 => {
+                f[o + 3] -= 0.018
+                f[o + 4] -= 0.033
+            }
+            2 => {
+                f[o + 2] += loose(mut s) * 0.07
+                f[o + 3] -= 0.006
+                f[o + 4] -= 0.011
+            }
+            3 => {
+                f[o + 2] += loose(mut s) * 0.025
+                f[o + 4] -= 0.007
+            }
+            _ => {
+                f[o + 3] += 0.11
+                f[o + 4] -= 0.06
+            }
+        }
+        f[o] += f[o + 2]
+        f[o + 1] += f[o + 3]
+    }
+    for y in 2..h - 4 {
+        for x in 2..w - 2 {
+            let i = y * w + x
+            match material(g[i]) {
+                .Fire => {
+                    let r = roll(mut s, 1000)
+                    let (px, py) = (x.to_f32() + loose(mut s), y.to_f32() + 0.5)
+                    if r < 9 {
+                        let a = loose(mut s) * 0.35
+                        let b = -0.75 + loose(mut s) * 0.25
+                        birth(mut f, mut s, px, py, a, b, 2.0)
+                    } else if r < 19 {
+                        let a = loose(mut s) * 0.08
+                        birth(mut f, mut s, px, py - 22.0, a, -0.34, 3.0)
+                    }
+                }
+                .Ember => {
+                    let r = roll(mut s, 10000)
+                    if r < 14 {
+                        let a = loose(mut s) * 0.2
+                        birth(mut f, mut s, x.to_f32(), y.to_f32(), a, -0.35, 2.0)
+                    } else if r < 40 {
+                        let a = loose(mut s) * 0.05
+                        birth(mut f, mut s, x.to_f32(), y.to_f32() - 2.0, a, -0.2, 3.0)
+                    }
+                }
+                .Water => {
+                    // About to land: kicks up splashes.
+                    if g[i + w] == byte(.Air) && g[i + w * 3] != byte(.Air) && g[i + w * 3] != byte(.Plant) && chance(mut s, 70) {
+                        let a = loose(mut s) * 0.7
+                        let b = -0.5 - loose(mut s) * 0.3
+                        birth(mut f, mut s, x.to_f32(), (y + 2).to_f32(), a, b, 4.0)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// What is under the mouse, as a number the page turns into a sentence:
+/// 0 nothing, 1 stone, 2 dry soil, 20 moist soil, 21 soaked, 3 compost, 4 water, 5 seed,
+/// 7 fire, 8 smoke, 9 ash, 10 ember, 90 grass, 91 water lily, 100+species flower, 110+species plant.
+pub fn look(g: [u8], p: [f32], w: u64, h: u64, x: u64, y: u64) -> u32 {
+    if w < 8 || h < 8 || x >= w || y >= h || g.len() < w * h * 4 || p.len() < MAX_NODES * STRIDE_LEN { return 0 }
+    let i = y * w + x
+    let m = material(g[i])
+    if m == .Air || m == .Plant {
+        let (best, found): (f32, u32) = (169.0, 0)
+        for k in 0..MAX_NODES {
+            let o = k * STRIDE_LEN
+            let kind = p[o + KIND].to_u64()
+            if kind == 0 { continue }
+            let (dx, dy) = (p[o + 1] - x.to_f32(), p[o + 2] - y.to_f32())
+            let d = dx * dx + dy * dy
+            let d = if kind == 3 { d * 0.6 } else if kind == 5 { d * 4.0 } else { d }
+            if d < best {
+                best = d
+                let esp = p[o + 4].to_u32()
+                found = if kind == 5 { 90 } else if kind == 6 { 91 } else if kind == 3 { 100 + esp } else { 110 + esp }
+            }
+        }
+        return found
+    }
+    let moisture = g[w * h + i]
+    match m {
+        .Soil => if moisture < 25 { 2 } else if moisture > SOAKED { 21 } else { 20 },
+        _ => byte(m).to_u32(),
+    }
+}

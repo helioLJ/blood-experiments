@@ -1,0 +1,146 @@
+/// Loose toys: ball, leaf and boat. The fluid carries and spins them, and they push the
+/// fluid back. Each one: kind, x, y, vx, vy, angle, turn, held.
+namespace fluid
+
+pub const PER_OBJECT: u64 = 8
+pub const MAX_OBJECTS: u64 = 16
+
+/// Object radius in grid cells.
+pub fn object_radius(kind: f32, height: f32) -> f32 {
+    if kind == 1.0 { height * 0.05 } else if kind == 2.0 { height * 0.04 } else { height * 0.055 }
+}
+
+fn current(c: [f32], g: Grid, x: f32, y: f32) -> (f32, f32) {
+    (sample(c, field(g, F_U), g, x + 0.5, y), sample(c, field(g, F_V), g, x, y + 0.5))
+}
+
+@inline
+fn distance(c: [f32], g: Grid, x: f32, y: f32) -> f32 { sample(c, field(g, F_DIST), g, x, y) }
+
+@export("fluid_objects")
+pub fn fluid_objects(mut c: [f32], mut o: [f32], top: f32, base: f32) {
+    if !ready(c) { return }
+    let g = grid(c)
+    let n = std.num.min<u64>(o.len() / PER_OBJECT, MAX_OBJECTS)
+    let (w, h) = (g.w.to_f32(), g.h.to_f32())
+    let t = c[H_FRAME] / 60.0
+    // The free area: away from the edges and from the top and bottom bars (margins in cells).
+    let (up, low) = (limit(top, 2.0, h * 0.3), limit(base, 2.0, h * 0.3))
+    let side = h * 0.04
+    let breeze = 0.007 * h / 256.0
+    for k in 0..n {
+        let b = k * PER_OBJECT
+        let kind = o[b]
+        if kind == 0.0 { continue }
+        let r = object_radius(kind, h)
+        let (x, y, vx, vy) = (o[b + 1], o[b + 2], o[b + 3], o[b + 4])
+        let (ang, turn) = (o[b + 5], o[b + 6])
+        if o[b + 7] == 0.0 {
+            // Drag: velocity tends to the average of the current on the four sides.
+            let (lu, lv) = current(c, g, x + r * 0.8, y)
+            let (or_else, ov) = current(c, g, x - r * 0.8, y)
+            let (su, sv) = current(c, g, x, y + r * 0.8)
+            let (nu, nv) = current(c, g, x, y - r * 0.8)
+            let (mu, mv) = ((lu + or_else + su + nu) * 0.25, (lv + ov + sv + nv) * 0.25)
+            let grab: f32 = if kind == 1.0 { 0.035 } else if kind == 2.0 { 0.1 } else { 0.06 }
+            // Neutral buoyancy: neither sinks nor rises, just drifts. A breeze of its own, slow and
+            // different for each one, keeps them from parking.
+            let phase = k.to_f32() * 2.4
+            vx += (mu - vx) * grab + std.f32.sin(t * 0.53 + phase) * breeze
+            vy += (mv - vy) * grab + std.f32.cos(t * 0.41 + phase * 1.7) * breeze * 0.8
+            // Near the margin, a gentle push back to the middle.
+            let slack = r * 2.5
+            vx += std.f32.max(side + slack - x, 0.0) * 0.0016 - std.f32.max(x - (w - 1.0 - side - slack), 0.0) * 0.0016
+            vy += std.f32.max(up + slack - y, 0.0) * 0.0016 - std.f32.max(y - (h - 1.0 - low - slack), 0.0) * 0.0016
+            vx *= 0.99
+            vy *= 0.99
+            let rot = ((lv - ov) - (su - nu)) / (3.2 * r)
+            turn += (rot - turn) * 0.09
+            // The boat has a keel: it stands up again.
+            if kind == 3.0 { turn = turn * 0.88 - std.f32.sin(ang) * 0.022 }
+            x += vx
+            y += vy
+        }
+        ang += turn
+        // Edges and walls: bounces. Whatever is in the hand can go anywhere on screen.
+        let loose = o[b + 7] == 0.0
+        let (x0, x1) = if loose { (side + r, w - 1.0 - side - r) } else { (r, w - 1.0 - r) }
+        let (y0, y1) = if loose { (up + r, h - 1.0 - low - r) } else { (r, h - 1.0 - r) }
+        if x < x0 { x = x0
+            vx = std.f32.abs(vx) * 0.8 }
+        if x > x1 { x = x1
+            vx = -std.f32.abs(vx) * 0.8 }
+        if y < y0 { y = y0
+            vy = std.f32.abs(vy) * 0.8 }
+        if y > y1 { y = y1
+            vy = -std.f32.abs(vy) * 0.8 }
+        let free_until = distance(c, g, x, y)
+        if free_until < r {
+            let gx = distance(c, g, x + 1.0, y) - distance(c, g, x - 1.0, y)
+            let gy = distance(c, g, x, y + 1.0) - distance(c, g, x, y - 1.0)
+            let t = std.f32.sqrt(gx * gx + gy * gy) + 0.0001
+            let (nx, ny) = (gx / t, gy / t)
+            let background = std.f32.min(r - free_until, r)
+            x += nx * background
+            y += ny * background
+            let against = vx * nx + vy * ny
+            if against < 0.0 {
+                vx -= 1.7 * against * nx
+                vy -= 1.7 * against * ny
+            }
+        }
+        o[b + 1] = x
+        o[b + 2] = y
+        o[b + 3] = limit(vx, -VMAX, VMAX)
+        o[b + 4] = limit(vy, -VMAX, VMAX)
+        o[b + 5] = ang
+        o[b + 6] = limit(turn, -0.35, 0.35)
+        push(mut c, g, x, y, o[b + 3], o[b + 4], o[b + 6], r)
+    }
+    // Collisions between them.
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (i * PER_OBJECT, j * PER_OBJECT)
+            if o[a] == 0.0 || o[b] == 0.0 { continue }
+            let (dx, dy) = (o[b + 1] - o[a + 1], o[b + 2] - o[a + 2])
+            let d = std.f32.sqrt(dx * dx + dy * dy) + 0.001
+            let sum = object_radius(o[a], h) + object_radius(o[b], h)
+            if d >= sum { continue }
+            let (nx, ny) = (dx / d, dy / d)
+            let middle = (sum - d) * 0.5
+            o[a + 1] -= nx * middle
+            o[a + 2] -= ny * middle
+            o[b + 1] += nx * middle
+            o[b + 2] += ny * middle
+            let strike = (o[a + 3] - o[b + 3]) * nx + (o[a + 4] - o[b + 4]) * ny
+            if strike > 0.0 {
+                o[a + 3] -= strike * nx * 0.9
+                o[a + 4] -= strike * ny * 0.9
+                o[b + 3] += strike * nx * 0.9
+                o[b + 4] += strike * ny * 0.9
+            }
+        }
+    }
+}
+
+/// A moving body drags the fluid around it.
+fn push(mut c: [f32], g: Grid, x: f32, y: f32, vx: f32, vy: f32, turn: f32, r: f32) {
+    let force = std.f32.min((std.f32.abs(vx) + std.f32.abs(vy)) * 0.25 + std.f32.abs(turn) * 2.0, 0.6)
+    if force < 0.04 { return }
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let reach = r * 1.2
+    let x0 = std.f32.max(x - reach, 1.0).to_u64()
+    let y0 = std.f32.max(y - reach, 1.0).to_u64()
+    let x1 = std.num.min<u64>((x + reach).to_u64() + 1, g.w - 1)
+    let y1 = std.num.min<u64>((y + reach).to_u64() + 1, g.h - 1)
+    for j in y0..y1 {
+        for k in x0..x1 {
+            let (dx, dy) = (k.to_f32() - x, j.to_f32() - y)
+            let q = 1.0 - (dx * dx + dy * dy) / (reach * reach)
+            if q <= 0.0 { continue }
+            let i = j * g.w + k
+            c[u + i] += (vx - dy * turn - c[u + i]) * q * force
+            c[v + i] += (vy + dx * turn - c[v + i]) * q * force
+        }
+    }
+}

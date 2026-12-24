@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en-US">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Living garden in Blood</title>
+<style>
+  :root { --ink: #f4ede6; --weak: #c4b8b6; --blood: #e11d3c; --glass: rgba(16, 11, 16, .72); --line: rgba(255, 240, 230, .13) }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0b0e; color: var(--ink); font: 14px/1.4 ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace; -webkit-user-select: none; user-select: none }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; display: block }
+  header { position: fixed; left: 22px; top: 18px; pointer-events: none; text-shadow: 0 1px 10px rgba(0, 0, 0, .65) }
+  h1 { margin: 0; font-size: 21px; letter-spacing: .02em; display: flex; align-items: center; gap: 9px }
+  h1 i { width: 12px; height: 12px; background: var(--blood); border-radius: 50% 0 50% 50%; transform: rotate(-45deg) }
+  header p { margin: 4px 0 0; font-size: 13px; color: var(--ink); max-width: 34em }
+  nav { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; align-items: center; gap: 14px; padding: 8px 12px; background: var(--glass); border: 1px solid var(--line); border-radius: 16px; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); white-space: nowrap; box-shadow: 0 12px 40px rgba(0, 0, 0, .35) }
+  .group { display: flex; align-items: center; gap: 4px }
+  .scratch { width: 1px; height: 28px; background: var(--line) }
+  button { all: unset; cursor: pointer; padding: 7px 10px; border-radius: 10px; display: flex; align-items: center; gap: 7px; color: var(--weak); border: 1px solid transparent }
+  button:hover { color: var(--ink); background: rgba(255, 255, 255, .07) }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--blood); outline-offset: 2px }
+  button[aria-pressed="true"] { color: var(--ink); background: rgba(225, 29, 60, .24); border-color: rgba(225, 29, 60, .8) }
+  .am { width: 11px; height: 11px; border-radius: 4px }
+  label { display: flex; align-items: center; gap: 8px; color: var(--weak); font-size: 12px }
+  input[type=range] { width: 88px; accent-color: var(--blood); margin: 0 }
+  #clock { min-width: 3.2em; color: var(--ink) }
+  #info { position: fixed; right: 18px; top: 20px; font-size: 11px; color: var(--ink); opacity: .6; pointer-events: none; text-shadow: 0 1px 8px rgba(0, 0, 0, .7) }
+  #guide { position: fixed; left: 22px; top: 92px; min-width: 250px; padding: 9px 13px 10px; background: var(--glass); border: 1px solid var(--line); border-radius: 12px; pointer-events: none; transition: border-color .4s }
+  #guide small { display: block; font-size: 10.5px; color: var(--weak) }
+  #guide b { display: flex; align-items: center; gap: 8px; margin: 2px 0 1px; font-size: 13.5px }
+  #guide b i { width: 11px; height: 11px; flex: none; border: 1.5px solid var(--weak); border-radius: 50% }
+  #guide span { font-size: 11.5px; color: var(--weak) }
+  #guide.done { border-color: #7fd47a }
+  #guide.done b i { border-color: #7fd47a; background: #7fd47a; box-shadow: 0 0 10px #7fd47a }
+  #caption { position: fixed; left: 0; top: 0; padding: 4px 9px; font-size: 12px; background: var(--glass); border: 1px solid var(--line); border-radius: 8px; pointer-events: none; white-space: nowrap }
+  [hidden] { display: none !important }
+  @media (max-width: 1120px) {
+    nav { gap: 8px; padding: 7px 8px; font-size: 12px }
+    button { padding: 6px 7px; gap: 5px }
+    input[type=range] { width: 62px }
+    label span.long { display: none }
+  }
+  @media (max-width: 860px) {
+    nav { flex-wrap: wrap; justify-content: center; gap: 4px 8px; padding: 6px; width: calc(100% - 16px); box-sizing: border-box; white-space: normal; bottom: 8px }
+    button { padding: 5px 6px }
+    #guide { left: 14px; top: 84px; min-width: 0; right: 14px }
+    header p { font-size: 12px }
+    .scratch, #info { display: none }
+    header { left: 14px; right: 14px; top: 12px }
+    .group { flex-wrap: wrap; justify-content: center }
+  }
+</style>
+<canvas id="screen" aria-label="Garden: drag to paint materials"></canvas>
+<header>
+  <h1><i></i>Living garden</h1>
+  <p>Drag on the screen to plant, water or start a fire. Every grain follows rules written in Blood.</p>
+</header>
+<div id="info"></div>
+<div id="guide" aria-live="polite"></div>
+<div id="caption" hidden></div>
+<nav aria-label="Tools">
+  <div class="group" id="tools">
+    <button data-m="2" aria-pressed="false"><span class="am" style="background:#9a5c32"></span>Soil</button>
+    <button data-m="4" aria-pressed="true"><span class="am" style="background:#38a8c8"></span>Water</button>
+    <button data-m="5" aria-pressed="false"><span class="am" style="background:#f2c14e"></span>Seed</button>
+    <button data-m="7" aria-pressed="false"><span class="am" style="background:#ff6a1f"></span>Fire</button>
+    <button data-m="1" aria-pressed="false"><span class="am" style="background:#85838f"></span>Stone</button>
+    <button data-m="0" aria-pressed="false"><span class="am" style="box-shadow: inset 0 0 0 1.5px #c4b8b6"></span>Erase</button>
+  </div>
+  <label><span class="long">Brush</span><input id="brush" type="range" min="1" max="24" value="7" aria-label="Brush size"></label>
+  <span class="scratch"></span>
+  <div class="group">
+    <button id="rain" aria-pressed="false">Rain</button>
+    <button id="fresh">Start over</button>
+  </div>
+  <span class="scratch"></span>
+  <label><span id="clock">14:00</span><input id="hour" type="range" min="0" max="24" step="0.05" value="14" aria-label="Time of day"></label>
+  <button id="run" aria-pressed="true">Time flows</button>
+</nav>
+<!--SCRIPT-->
+</html>

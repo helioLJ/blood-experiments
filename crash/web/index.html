@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en-US">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Crash · crash test in Blood</title>
+<style>
+  :root { --blood: #ff2744; --text: #f2f1f5; --weak: #b6b4c3; --glass: rgba(14, 11, 20, .9); --thread: rgba(255,255,255,.14); --on: #5fe0ff; }
+  * { box-sizing: border-box; margin: 0; padding: 0 }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #07050a; color: var(--text);
+    font: 13px/1.35 ui-monospace, "SF Mono", Menlo, monospace; -webkit-user-select: none; user-select: none }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab }
+  header { position: fixed; left: 22px; top: 18px; pointer-events: none; text-shadow: 0 1px 8px #000 }
+  header::before { content: ""; position: fixed; inset: 0 0 auto 0; height: 150px; z-index: -1; background: linear-gradient(180deg, rgba(5,3,8,.9) 0, rgba(5,3,8,.55) 45%, transparent 100%) }
+  h1 { font: 900 30px/1 "Helvetica Neue", Impact, sans-serif; letter-spacing: .02em; color: var(--blood); display: flex; align-items: center; gap: 8px }
+  h1 svg { width: 19px; height: 26px; fill: var(--blood) }
+  header p { margin-top: 7px }
+  header small { display: block; margin-top: 3px; color: var(--weak); font-size: 11px }
+
+  .ic { width: 24px; height: 24px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+  button { position: relative; font: inherit; color: var(--text); background: none; border: 1px solid transparent; border-radius: 9px; min-width: 40px; min-height: 40px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 8px }
+  button:hover:not(:disabled) { background: rgba(255,255,255,.09) }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--on); outline-offset: 2px }
+  button:disabled { opacity: .3; cursor: default }
+  /* Selected: light outline. Solid red is only for the main action of the moment. */
+  button[aria-pressed="true"] { border-color: rgba(255,255,255,.85); background: rgba(255,255,255,.16) }
+  button.strong { background: var(--blood); border-color: var(--blood); color: #fff }
+  button.strong:hover:not(:disabled) { background: #ff4a62 }
+  kbd { font: 10px/1 ui-monospace, Menlo, monospace; color: var(--weak); border: 1px solid var(--thread); border-radius: 4px; padding: 2px 4px }
+  button.strong kbd { color: #fff; border-color: rgba(255,255,255,.45) }
+  h2 { font-size: 11px; font-weight: 400; letter-spacing: .16em; text-transform: uppercase; color: var(--weak) }
+  input[type=range] { accent-color: var(--blood); height: 26px; cursor: pointer }
+  output { min-width: 8ch; font-variant-numeric: tabular-nums }
+
+  .glass, #corner button, #prepare, #cast, #actions .bar, #modes, #settings, #derby, #launcher, #modeName { background-color: var(--glass); border: 1px solid var(--thread); }
+
+  #corner { position: fixed; right: 16px; top: 16px; display: flex; gap: 6px }
+  #corner button { width: 42px; height: 42px }
+  #corner button:hover { background-color: #2b2635 }
+  #corner button[aria-pressed="true"] { border-color: var(--on); color: var(--on) }
+  #settings { position: fixed; right: 16px; top: 66px; z-index: 4; width: 268px; padding: 12px; border-radius: 12px; display: none; flex-direction: column; gap: 8px }
+  body.adjusting #settings { display: flex }
+  .segment { display: flex; gap: 3px; padding: 3px; border-radius: 11px; background: rgba(255,255,255,.06) }
+  .segment button { flex: 1; padding: 0 8px; min-height: 40px }
+  button.key { justify-content: flex-start; gap: 10px; padding: 0 8px }
+  button.key i { width: 34px; height: 20px; border-radius: 10px; background: rgba(255,255,255,.18); position: relative }
+  button.key i::after { content: ""; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s }
+  button.key[aria-pressed="true"] { border-color: transparent; background: none }
+  button.key[aria-pressed="true"] i { background: var(--on) } button.key[aria-pressed="true"] i::after { left: 17px; background: #07222b }
+
+  #scoreboard { position: fixed; right: 22px; top: 70px; text-align: right; pointer-events: none; text-shadow: 0 1px 10px #000; opacity: 0; transition: opacity .25s }
+  #scoreboard.visible { opacity: 1 }
+  body.adjusting #scoreboard { visibility: hidden }
+  #scoreboard b { display: block; font: 900 46px/1 "Helvetica Neue", Impact, sans-serif; font-variant-numeric: tabular-nums }
+  #scoreboard span { color: var(--blood); letter-spacing: .18em; font-size: 11px; text-transform: uppercase }
+  #badge { position: fixed; left: 50%; top: 22px; transform: translateX(-50%); padding: 5px 14px; border: 1px solid var(--blood); color: var(--blood); background: var(--glass); letter-spacing: .3em; font-size: 12px; display: none; pointer-events: none; white-space: nowrap }
+  #aim { position: fixed; transform: translate(-50%, -100%); padding: 6px 12px 7px; border: 1px solid var(--blood); border-radius: 9px; background: var(--glass); text-align: center; pointer-events: none; display: none; white-space: nowrap }
+  #aim.visible { display: block }
+  #aim b { font: 900 26px/1 "Helvetica Neue", Impact, sans-serif; font-variant-numeric: tabular-nums }
+  #aim small { display: block; color: var(--weak); font-size: 11px }
+
+  #derby { position: fixed; left: 18px; top: 154px; width: 256px; white-space: nowrap; padding: 10px 12px; border-radius: 12px; display: none; pointer-events: none }
+  #derby.visible { display: block }
+  #derby h2 { display: flex; justify-content: space-between; gap: 10px; color: var(--blood); margin-bottom: 6px }
+  #derby h2 span { color: var(--weak); letter-spacing: 0; text-transform: none }
+  #derby ol { list-style: none }
+  #derby li { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: 0 8px; align-items: center; padding: 3px 0; font-size: 12px }
+  #derby li span { overflow: hidden; text-overflow: ellipsis }
+  #derby li i { width: 8px; height: 8px; border-radius: 2px; box-shadow: 0 0 0 1px rgba(255,255,255,.3) }
+  #derby li small { margin-left: 6px; color: var(--blood); font-size: 10px }
+  #derby li b { font-variant-numeric: tabular-nums }
+  #derby li em { grid-column: 2 / 4; height: 2px; background: var(--blood); margin-top: 2px }
+  #derby li.outside { opacity: .55 }
+
+  #prepare { position: fixed; left: 18px; top: 98px; height: 48px; padding: 0 12px; border-radius: 12px; justify-content: flex-start; gap: 10px }
+  #prepare:hover:not(:disabled) { background-color: #2b2635 }
+  #prepare span { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.2 }
+  #prepare small { font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--weak) }
+  body.choosing #prepare, body.replay #prepare { display: none }
+
+  #cast { position: fixed; left: 18px; top: 92px; width: 308px; max-height: calc(100vh - 92px - 16px); display: none; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px }
+  body.choosing #cast { display: flex }
+  body.waiting:not(.choosing) #cast { display: none }
+  body.choosing #info, body.replay #cast { display: none }
+  #scenes { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; flex: none }
+  #scenes button { justify-content: flex-start; padding: 0 7px; gap: 7px; border-color: var(--thread); font-size: 12px; min-height: 42px }
+  #scenes button[aria-pressed="true"] { border-color: rgba(255,255,255,.85) }
+  #scenes .ic { width: 22px; height: 22px }
+  #slots { overflow-y: auto; min-height: 60px; flex: 0 1 auto; display: flex; flex-direction: column; gap: 8px; padding: 2px }
+  #slots p { color: var(--weak) }
+  .slot { flex: none }
+  .slot h3 { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 3px }
+  .slot h3 small { font-weight: 400; color: var(--weak) }
+  #slots .kinds { display: flex; gap: 3px; align-items: center }
+  #slots .kinds button { padding: 0 3px; border-color: var(--thread); min-width: 42px; flex: none }
+  #slots .kinds button[aria-pressed="true"] { border-color: rgba(255,255,255,.85) }
+  #slots svg { display: block; width: 32px; height: 14px; fill: currentColor }
+  #slots .kinds button > b { display: block }
+  #slots button small { display: block; font-size: 10px }
+  #slots button[data-lottery] { flex-direction: column; gap: 2px; flex: 1; height: 48px }
+  #slots button.color { margin-left: auto; border: 0; min-width: 40px; width: 40px }
+  #slots button.color::before { content: ""; width: 22px; height: 22px; border-radius: 50%; background: var(--color); box-shadow: 0 0 0 1px rgba(255,255,255,.4) }
+  #slots label.vel { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--weak) }
+  #slots label.vel input { flex: 1; min-width: 0 }
+  #startBtn { flex: none; display: none; min-height: 46px; font-size: 16px; font-weight: 700; border-radius: 11px }
+  body.waiting #startBtn { display: inline-flex }
+  #startBtn .ic { width: 20px; height: 20px }
+
+  #actions span i { font-style: normal }
+  #actions { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%) }
+  #actions .bar { display: flex; gap: 4px; padding: 5px; border-radius: 15px }
+  #actions button { flex-direction: column; gap: 3px; width: 92px; height: 68px; padding: 6px 2px 4px; font-size: 12px; border-radius: 11px }
+  #actions button kbd { position: absolute; right: 3px; top: 3px; border: 0; padding: 0; font-size: 9px; opacity: .8 }
+  #actions button#exit, #actions button#pause { width: 124px }
+  /* On: cyan and a lit dot. */
+  #actions button#slow[aria-pressed="true"], #actions button#launch[aria-pressed="true"] { border-color: var(--on); color: var(--on); background: rgba(95,224,255,.14) }
+  #actions button#slow[aria-pressed="true"]::after { content: ""; position: absolute; left: 7px; top: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--on) }
+  .bar.reviewing, body.replay .bar.normal { display: none !important }
+  body.replay .bar.reviewing { display: flex !important }
+  /* Waiting for the start: with the panel open its own button calls; collapsed, the bar does. */
+  body.waiting.choosing:not(.replay) #actions, body:not(.waiting) #startNow { display: none }
+  body.waiting:not(.replay) .bar.normal > :not(#startNow, #slow) { display: none }
+  #actions button#startNow { width: 184px; font-size: 16px; font-weight: 700 }
+  #actions button#startNow .ic { width: 24px; height: 24px }
+
+  #cameras { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px }
+  #modeName { padding: 4px 9px; border-radius: 7px; font-size: 11px; color: var(--weak); pointer-events: none; white-space: nowrap }
+  #modes { display: flex; flex-direction: column; gap: 3px; padding: 4px; border-radius: 13px }
+  #modes button { width: 42px; height: 42px }
+  #recenter { margin-top: 5px }
+  #recenter::before { content: ""; position: absolute; left: 6px; right: 6px; top: -5px; height: 1px; background: var(--thread) }
+
+  #launcher { position: fixed; left: 50%; bottom: 108px; transform: translateX(-50%); width: 372px; max-width: calc(100vw - 16px); display: none; flex-direction: column; gap: 7px; padding: 10px; border-radius: 13px; border-color: var(--on) }
+  body.launch:not(.replay) #launcher { display: flex }
+  #launcher p { text-align: center; font-size: 12px }
+  #launcher p b { color: var(--on) }
+  #force { display: flex; align-items: center; gap: 9px; padding: 0 6px; color: var(--weak) }
+  #force input { flex: 1; min-width: 0 }
+
+  #tip { position: fixed; left: 50%; bottom: 112px; transform: translateX(-50%); padding: 8px 14px; white-space: nowrap; background: var(--glass); border: 1px solid var(--thread); border-radius: 9px; pointer-events: none; opacity: 0; transition: opacity .4s }
+  #tip.visible { opacity: 1 }
+  body.launch #tip, body.replay #tip, body.choosing #tip { display: none }
+  #help { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 6; padding: 18px 22px; background: rgba(12, 8, 14, .96); border: 1px solid var(--thread); border-radius: 12px; display: none; width: max-content; max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); overflow: auto }
+  #help.visible { display: block }
+  #help h2 { color: var(--blood); margin-bottom: 10px }
+  #help dl { display: grid; grid-template-columns: auto auto; gap: 6px 22px }
+  #help dd { color: var(--weak) }
+
+  @media (hover: hover) {
+    [data-tip]:not(:disabled):hover::before, [data-tip]:focus-visible::before { content: attr(data-tip); position: absolute; z-index: 8; padding: 5px 9px; background: #17121f; color: var(--text); border: 1px solid var(--thread); border-radius: 7px; font: 12px/1.3 ui-monospace, Menlo, monospace; white-space: nowrap; pointer-events: none }
+    #actions [data-tip]:hover::before, #actions [data-tip]:focus-visible::before { bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%) }
+    #modes [data-tip]:hover::before, #modes [data-tip]:focus-visible::before { right: calc(100% + 10px); left: auto; top: 50%; transform: translateY(-50%) }
+    #recenter[data-tip]:hover::before { top: 50%; height: auto; background: #17121f }
+    #corner [data-tip]:hover::before, #corner [data-tip]:focus-visible::before { top: calc(100% + 8px); right: 0 }
+    #prepare[data-tip]:hover::before { top: calc(100% + 8px); left: 0 }
+    #scenes [data-tip]:hover::before, #scenes [data-tip]:focus-visible::before { bottom: calc(100% + 6px); left: 0 }
+    #scenes button:nth-child(2n)[data-tip]:hover::before { left: auto; right: 0 }
+  }
+
+  /* Once armed, the launch panel already says what to do: the button's tip would cover it. */
+  body.launch #actions #launch::before { display: none }
+
+  /* Idle for a few seconds, the interface gets out of the way. */
+  #corner, #prepare, #actions, #cameras, header p, header small { transition: opacity .5s }
+  body.quiet #corner, body.quiet #prepare, body.quiet #actions, body.quiet #cameras { opacity: .2 }
+  body.quiet header p, body.quiet header small { opacity: 0 }
+
+  .replay #derby, .replay #scoreboard, .replay header p, .replay header small, .replay #corner, .replay #settings { display: none }
+  body.replay::before, body.replay::after { content: ""; position: fixed; left: 0; right: 0; height: 58px; background: #000; z-index: 0; pointer-events: none }
+  body.replay::before { top: 0 } body.replay::after { bottom: 0 }
+  body.replay header, body.replay #badge, body.replay #actions, body.replay #cameras { z-index: 1 }
+  body.replay #badge { display: block }
+  body.replay #actions { bottom: 8px }
+  body.replay #cameras { bottom: 66px }
+
+  #input { position: fixed; inset: 0; z-index: 9; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: radial-gradient(ellipse at 50% 40%, #1c0a12, #07050a 70%); transition: opacity .45s }
+  #input.outside { opacity: 0; pointer-events: none }
+  #input b { font: 900 44px/1 "Helvetica Neue", Impact, sans-serif; color: var(--blood) }
+  #input span { color: var(--weak) }
+
+  @media (max-width: 760px) {
+    header { left: 10px; top: 14px } header p, header small { display: none } h1 { font-size: 23px }
+    #corner { right: 8px; top: 8px } #settings { right: 8px; top: 56px }
+    #scoreboard { right: 10px; top: 56px } #scoreboard b { font-size: 34px }
+    #prepare { left: 8px; top: 56px }
+    #cast { left: 8px; right: 8px; top: 56px; width: auto; max-height: calc(100vh - 56px - 68px) }
+    #derby { left: 8px; top: 112px; width: 244px }
+    #derby li { font-size: 11px }
+    #actions { bottom: 8px } #actions button { width: 70px; height: 62px; font-size: 11px }
+    #actions button kbd, #actions span i { display: none }
+    #actions button#startNow { width: 172px; font-size: 15px } #actions button#startNow kbd { display: block }
+    #actions .bar { gap: 1px; padding: 4px }
+    #cameras { left: 0; right: 0; bottom: 86px; align-items: center; pointer-events: none }
+    #modes { flex-direction: row; pointer-events: auto } #recenter { margin-top: 0; margin-left: 6px } #recenter::before { display: none }
+    body.choosing #cameras { display: flex; bottom: 8px }
+    body.replay #cameras { bottom: 80px }
+    #launcher { bottom: 176px }
+    #badge { left: auto; right: 10px; transform: none }
+    body.adjusting #prepare, body.adjusting #derby { visibility: hidden }
+    #tip { white-space: normal; width: 90vw; bottom: 180px }
+    #help dl { grid-template-columns: 1fr; gap: 1px } #help dd { margin-bottom: 7px }
+  }
+</style>
+<body>
+<canvas id="screen"></canvas>
+<header>
+  <h1><svg viewBox="0 0 20 28"><path d="M10 0C12 8 20 12 20 18a10 10 0 0 1-20 0C0 12 8 8 10 0Z"/></svg>CRASH</h1>
+  <p>Pick a scene and hit start. Drag to look around.</p>
+  <small id="info">Self-driving, empty cars. Physics in Blood.</small>
+</header>
+<div id="corner">
+  <button id="soundQuick" aria-label="Sound" aria-pressed="false" data-tip="Sound"><svg class="ic" data-ic="muted" aria-hidden="true"></svg></button>
+  <button id="gear" aria-label="Settings" aria-expanded="false" data-tip="Settings"><svg class="ic" data-ic="settings" aria-hidden="true"></svg></button>
+  <button id="helpBtn" aria-label="Help" data-tip="Controls (H)"><svg class="ic" data-ic="help" aria-hidden="true"></svg></button>
+</div>
+<aside id="settings" aria-label="Settings">
+  <h2>Explosions</h2>
+  <div class="segment" id="explosions"><button data-mode="1">Rare</button><button data-mode="2">Normal</button><button data-mode="3">Always</button></div>
+  <h2>Sound</h2>
+  <button id="sound" class="key" role="switch" aria-pressed="false"><i></i><span>Off</span></button>
+</aside>
+<div id="scoreboard"><span>impact</span><b id="kmh">0</b><span>km/h</span></div>
+<div id="badge">REPLAY</div>
+<div id="aim"></div>
+<aside id="derby"><h2>DAMAGE <span>retired: <b id="scraps">0</b></span></h2><ol id="list"></ol></aside>
+<div id="input"><b>CRASH</b><span>Preparing the track…</span></div>
+<button id="prepare" data-tip="Change scene or cars"><svg class="ic" data-ic="crossroads" aria-hidden="true" id="prepic"></svg><span><small>Scene</small><b id="prepName">Crossroads</b></span><svg class="ic" data-ic="open" aria-hidden="true"></svg></button>
+<aside id="cast">
+  <h2>Scene</h2>
+  <div id="scenes">
+      <button data-scene="crossroads" data-tip="Cars from several sides"><svg class="ic" data-ic="crossroads" aria-hidden="true"></svg><span>Crossroads</span></button>
+      <button data-scene="frontal" data-tip="Two cars head-on"><svg class="ic" data-ic="frontal" aria-hidden="true"></svg><span>Head-on</span></button>
+      <button data-scene="pileup" data-tip="A stopped line getting hit"><svg class="ic" data-ic="pileup" aria-hidden="true"></svg><span>Pileup</span></button>
+      <button data-scene="ramp" data-tip="Jump over the cars"><svg class="ic" data-ic="ramp" aria-hidden="true"></svg><span>Ramp</span></button>
+      <button data-scene="wall" data-tip="One car against concrete"><svg class="ic" data-ic="wall" aria-hidden="true"></svg><span>Wall</span></button>
+      <button data-scene="demolition" data-tip="Everyone against everyone"><svg class="ic" data-ic="demolition" aria-hidden="true"></svg><span>Derby</span></button>
+  </div>
+  <h2>Cars in this scene</h2>
+  <div id="slots"></div>
+  <button id="startBtn" class="strong"><svg class="ic" data-ic="resume" aria-hidden="true"></svg><span>Start</span><kbd>Enter</kbd></button>
+</aside>
+<div id="tip">Drag to orbit, two fingers to zoom, WASD to move. H shows every control.</div>
+<aside id="help">
+  <h2>Controls</h2>
+  <dl>
+    <dt>Drag (or one finger)</dt><dd>orbit the camera</dd>
+    <dt>Two fingers, wheel or pinch</dt><dd>zoom to where the pointer is</dd>
+    <dt>Option + drag, or right button</dt><dd>pan along the ground</dd>
+    <dt>W A S D, Q E, arrows</dt><dd>move, down and up, turn; Shift goes faster</dd>
+    <dt>Click a car, Tab</dt><dd>follow the car, go to the next one</dd>
+    <dt>Double click</dt><dd>center there</dd>
+    <dt>F</dt><dd>back to the action</dd>
+    <dt>C</dt><dd>automatic or free camera</dd>
+    <dt>L and drag, or Shift + drag</dt><dd>launch a car (1 to 4 picks the kind)</dd>
+    <dt>Enter, R</dt><dd>start, repeat</dd>
+    <dt>X, Space, V</dt><dd>detonate, slow motion or pause, replay</dd>
+    <dt>Shift + Tab, Esc</dt><dd>walk through the buttons, close or cancel</dd>
+  </dl>
+</aside>
+<aside id="launcher">
+  <p><b>Drag on the asphalt to launch</b> · <kbd>Esc</kbd> cancel</p>
+  <div class="segment" id="kinds"><button data-kind="0">Sedan</button><button data-kind="1">Sports</button><button data-kind="2">SUV</button><button data-kind="3">Truck</button></div>
+  <label id="force">speed <input id="vel" type="range" min="30" max="180" step="5" value="90"><output id="velOut">90 km/h</output></label>
+</aside>
+<nav id="actions" aria-label="Actions">
+  <div class="back to the normal bar">
+    <button id="startNow" class="action strong" data-tip="Sets the cars off"><svg class="ic" data-ic="resume" aria-hidden="true"></svg><span>Start</span><kbd>Enter</kbd></button>
+    <button id="reset" class="action" data-tip="Back to the start line with the same cars"><svg class="ic" data-ic="repeat" aria-hidden="true"></svg><span>Repeat</span><kbd>R</kbd></button>
+    <button id="detonate" class="action" data-tip="Blows up the most damaged car"><svg class="ic" data-ic="detonate" aria-hidden="true"></svg><span>Detonate</span><kbd>X</kbd></button>
+    <button id="launch" class="action" data-tip="Arms a launch"><svg class="ic" data-ic="launch" aria-hidden="true"></svg><span>Launch<i> car</i></span><kbd>L</kbd></button>
+    <button id="slow" class="action" data-tip="Slow motion: on and off"><svg class="ic" data-ic="slowmo" aria-hidden="true"></svg><span>Slow</span><kbd>Space</kbd></button>
+    <button id="replay" class="action" data-tip="Watch the crash again in three takes"><svg class="ic" data-ic="replay" aria-hidden="true"></svg><span>Replay</span><kbd>V</kbd></button>
+  </div>
+  <div class="bar reviewing">
+    <button id="pause" class="action" data-tip="Pauses the replay"><svg class="ic" data-ic="pauseIt" aria-hidden="true"></svg><span>Pause</span><kbd>Space</kbd></button>
+    <button id="exit" class="action" data-tip="Back to the track"><svg class="ic" data-ic="exit" aria-hidden="true"></svg><span>Exit replay</span><kbd>Esc</kbd></button>
+  </div>
+</nav>
+<div id="cameras">
+  <span id="modeName">Automatic</span>
+  <div id="modes" role="group" aria-label="Camera">
+    <button data-camera="auto" aria-label="Camera: Automatic" data-tip="Automatic (C)"><svg class="ic" data-ic="auto" aria-hidden="true"></svg></button>
+    <button data-camera="free" aria-label="Camera: Free" data-tip="Free (C)"><svg class="ic" data-ic="free" aria-hidden="true"></svg></button>
+    <button data-camera="follow" aria-label="Camera: Follow car" data-tip="Follow car"><svg class="ic" data-ic="follow" aria-hidden="true"></svg></button>
+    <button data-camera="hood" aria-label="Camera: Hood" data-tip="Hood"><svg class="ic" data-ic="hood" aria-hidden="true"></svg></button>
+    <button id="recenter" aria-label="Center on the action" data-tip="Center (F)"><svg class="ic" data-ic="recenter" aria-hidden="true"></svg></button>
+  </div>
+</div>
+<!--SCRIPT-->
+</body>
+</html>

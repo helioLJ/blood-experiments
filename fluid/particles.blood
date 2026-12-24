@@ -1,0 +1,90 @@
+/// Points of light carried by the current. Each one: x, y, previous x, previous y, life (0 to 1).
+namespace fluid
+
+pub const PER_POINT: u64 = 5
+
+@overflow(wrap)
+fn shuffle(n: u64) -> u64 {
+    let z = n * 0x9E37_79B9_7F4A_7C15 + 0x632B_E59B_D9B4_E019
+    let z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z ^ (z >> 31)
+}
+
+/// A number between 0 and 1 that depends only on `n`.
+@inline
+pub fn chance(n: u64) -> f32 { (shuffle(n) >> 40).to_f32() / 16777216.0 }
+
+fn glow(c: [f32], g: Grid, x: f32, y: f32) -> f32 {
+    let at = ink(g) + (y.to_u64() * g.w + x.to_u64()) * 4
+    c[at] + c[at + 1] + c[at + 2] + std.f32.max(c[at + 3], 0.0) * 6.0
+}
+
+/// In ordinary scenes the points go with the current. In the bonfire they are embers: born in the
+/// fire, they rise and get blown. In the galaxy the hand also pulls the stars.
+@export("fluid_carry")
+pub fn fluid_carry(c: [f32], mut p: [f32]) {
+    if !ready(c) { return }
+    let g = grid(c)
+    let (u, v) = (field(g, F_U), field(g, F_V))
+    let free = field(g, F_FREE)
+    let frame = c[H_FRAME].to_u64()
+    let ember = c[H_SCENE] == 1.0
+    let pull = c[H_ATTRACT_F]
+    let (w, h) = (g.w.to_f32(), g.h.to_f32())
+    for k in 0..p.len() / PER_POINT {
+        let b = k * PER_POINT
+        let (x, y) = (p[b], p[b + 1])
+        let vx = sample(c, u, g, x + 0.5, y)
+        let vy = sample(c, v, g, x, y + 0.5)
+        let life = p[b + 4] - 0.004 - 0.012 * chance(k)
+        if ember {
+            // Ember: light, hot and nervous.
+            let phase = c[H_FRAME] * 0.11 + k.to_f32()
+            vx += std.f32.sin(phase) * 0.45
+            vy -= 0.55 + 0.9 * chance(k * 7)
+            life -= 0.008
+        }
+        if pull > 0.0 {
+            let (dx, dy) = (c[H_ATTRACT_X] - x, c[H_ATTRACT_Y] - y)
+            let d = std.f32.sqrt(dx * dx + dy * dy) + 4.0
+            let k1 = pull * std.f32.max(0.0, 1.0 - d / (h * 0.45)) * 3.2
+            vx += (dx - dy * 1.4) / d * k1
+            vy += (dy + dx * 1.4) / d * k1
+        }
+        let (nx, ny) = (x + vx, y + vy)
+        let outside = !(nx > 1.0 && nx < w - 2.0 && ny > 1.0 && ny < h - 2.0)
+        if life <= 0.0 || outside || c[free + (ny + 0.5).to_u64() * g.w + (nx + 0.5).to_u64()] == 0.0 {
+            let s = frame * 7919 + k
+            let rx = 1.5 + chance(s * 3) * (w - 4.0)
+            let ry = 1.5 + chance(s * 3 + 1) * (h - 4.0)
+            // Half of the points are born anywhere; the other half look for places with
+            // ink or heat. Embers are only born in heat.
+            let dead: f32 = 0.0
+            if ember || k % 2 == 0 {
+                let best = glow(c, g, rx, ry)
+                for t in 1..10u64 {
+                    let tx = 1.5 + chance(s * 31 + t * 2) * (w - 4.0)
+                    let ty = 1.5 + chance(s * 31 + t * 2 + 1) * (h - 4.0)
+                    let q = glow(c, g, tx, ty)
+                    if q > best {
+                        best = q
+                        rx = tx
+                        ry = ty
+                    }
+                }
+                if ember && best < 3.0 { dead = 1.0 }
+            }
+            p[b] = rx
+            p[b + 1] = ry
+            p[b + 2] = rx
+            p[b + 3] = ry
+            p[b + 4] = if dead == 1.0 { 0.01 } else { 0.3 + 0.7 * chance(s * 3 + 2) }
+        } else {
+            p[b + 2] = x
+            p[b + 3] = y
+            p[b] = nx
+            p[b + 1] = ny
+            p[b + 4] = life
+        }
+    }
+}

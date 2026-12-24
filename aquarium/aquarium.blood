@@ -1,0 +1,701 @@
+/// Aquarium: the behavior of the fish (boids), the food, the scare and the bubbles.
+///
+/// JavaScript owns the memory and lends slices on each call. Nothing is kept
+/// between frames on this side, and there is no hidden randomness: the same seed and the
+/// same commands produce exactly the same sea.
+namespace aquarium
+
+// ---------------------------------------------------------------- vectors
+
+@derive(Copy)
+pub struct V3 {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    z: f32 = 0.0
+}
+
+@inline fn sum(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline fn less(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline fn times(a: V3, s: f32) -> V3 { V3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+@inline fn dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline fn module(a: V3) -> f32 { std.f32.sqrt(dot(a, a)) }
+@inline fn tex_unit(a: V3) -> V3 {
+    let m = module(a)
+    if m < 0.00001 { V3 { x: 1.0 } } else { times(a, 1.0 / m) }
+}
+
+@inline fn position(p: [f32], o: u64) -> V3 { V3 { x: p[o + PX], y: p[o + PY], z: p[o + PZ] } }
+@inline fn speed(p: [f32], o: u64) -> V3 { V3 { x: p[o + VX], y: p[o + VY], z: p[o + VZ] } }
+
+// ---------------------------------------------------------------- birth
+
+/// Populates the tank. Fish of the same species stay together in the slice: the GPU draws each
+/// species in one go.
+pub fn populate(mut p: [f32], seed: u32) {
+    let s = seed.to_u64()
+    let i: u64 = 0
+    for e in 0..N_SPECIES_LIST {
+        let esp = species(e)
+        // The shoal is born together, swimming in the same direction.
+        let cx = between(s, e, 90, -9.0, 9.0)
+        let heading: f32 = if e % 2 == 0 { 1.0 } else { -1.0 }
+        for k in 0..esp.how_many {
+            let o = i * STRIDE_LEN
+            if o + STRIDE_LEN > p.len { return }
+            let together = e == NEON || e == ANTHIAS
+            let x = if together { cx + between(s, i, 1, -4.0, 4.0) } else { between(s, i, 1, -14.0, 14.0) }
+            p[o + PX] = x
+            p[o + PY] = std.num.clamp<f32>(esp.height + between(s, i, 2, -2.0, 2.0), 2.5, HEIGHT - 1.5)
+            p[o + PZ] = between(s, i, 3, -4.0, 4.0)
+            if e == CLOWNFISH {
+                p[o + PX] = CELL_X + between(s, i, 1, -2.0, 2.0)
+                p[o + PY] = 3.6 + between(s, i, 2, -0.6, 0.8)
+                p[o + PZ] = CELL_Z + between(s, i, 3, -1.5, 2.0)
+            }
+            if e == SHARK {
+                p[o + PX] = -10.0 + 20.0 * k.to_f32()
+                p[o + PZ] = -5.0
+            }
+            p[o + VX] = heading * esp.cruise
+            p[o + VY] = 0.0
+            p[o + VZ] = between(s, i, 4, -0.4, 0.4)
+            p[o + PHASE] = between(s, i, 5, 0.0, std.f32.TAU)
+            p[o + SPECIES] = e.to_f32()
+            p[o + SIZE] = esp.size * between(s, i, 6, 0.82, 1.18)
+            p[o + TURN] = 0.0
+            p[o + FRIGHT] = 0.0
+            p[o + HUNGER] = between(s, i, 7, 0.0, 0.5)
+            p[o + SEED] = luck(s, i, 8)
+            p[o + SLOT] = between(s, i, 9, 0.0, std.f32.TAU)
+            p[o + STRAIN] = 0.4
+            p[o + EATEN] = 0.0
+            i += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- spatial grid
+
+/// To avoid comparing every fish with every other, the tank is cut into small boxes.
+/// Each fish only looks at its own box and the 26 around it.
+const CELL: f32 = 2.4
+const GX: u64 = 16
+const GY: u64 = 7
+const GZ: u64 = 8
+pub const BOXES: u64 = GX * GY * GZ
+/// How many neighbors a fish takes into account. Real fish also look at only a few.
+const ATTENTION: u64 = 14
+
+@inline
+fn index(v: f32, minimum: f32, n: u64) -> u64 {
+    let k = std.num.clamp<f32>((v - minimum) / CELL, 0.0, (n - 1).to_f32())
+    k.to_u64()
+}
+
+/// Builds the linked lists: grid[box] is the first fish (+1) and grid[BOXES + i] the next.
+fn assemble_grid(p: [f32], mut grid: [u32], n: u64) {
+    for c in 0..BOXES { grid[c] = 0 }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let o = i * STRIDE_LEN
+        let c = index(p[o + PX], -WIDTH, GX) + GX * (index(p[o + PY], 0.0, GY) + GY * index(p[o + PZ], -DEPTH, GZ))
+        grid[BOXES + i] = grid[c]
+        grid[c] = (i + 1).to_u32()
+    }
+}
+
+/// What a fish perceives around it.
+@derive(Copy)
+struct Neighborhood {
+    separate: V3
+    heading: V3
+    center: V3
+    equal: u64 = 0
+    /// The biggest scare among the neighbors: this is how fear runs through the shoal like a wave.
+    alarm: f32 = 0.0
+}
+
+fn look_around(p: [f32], grid: [u32], i: u64, esp: Species) -> Neighborhood {
+    let o = i * STRIDE_LEN
+    let here = position(p, o)
+    let mine = p[o + SPECIES].to_u64()
+    let v = Neighborhood { separate: V3 {}, heading: V3 {}, center: V3 {} }
+    let vision = if esp.separate * 3.2 > CELL { CELL } else { esp.separate * 3.2 }
+    let cx = index(here.x, -WIDTH, GX)
+    let cy = index(here.y, 0.0, GY)
+    let cz = index(here.z, -DEPTH, GZ)
+    let seen: u64 = 0
+    for gz in std.num.max(cz, 1) - 1..std.num.min(cz + 2, GZ) {
+        for gy in std.num.max(cy, 1) - 1..std.num.min(cy + 2, GY) {
+            for gx in std.num.max(cx, 1) - 1..std.num.min(cx + 2, GX) {
+                let link = grid[gx + GX * (gy + GY * gz)].to_u64()
+                while link != 0 {
+                    let j = link - 1
+                    link = grid[BOXES + j].to_u64()
+                    if j == i { continue }
+                    let q = j * STRIDE_LEN
+                    let d = less(here, position(p, q))
+                    let d2 = dot(d, d)
+                    if d2 > vision * vision { continue }
+                    let dist = std.f32.sqrt(d2)
+                    if dist < 1.8 && p[q + FRIGHT] > v.alarm { v.alarm = p[q + FRIGHT] }
+                    let other = p[q + SPECIES].to_u64()
+                    // Separation: pushes harder the closer they are.
+                    // The bigger the two, the farther apart they want to be.
+                    let bodies = (p[o + SIZE] + p[q + SIZE]) * 0.5
+                    let near = if other == mine { std.num.max<f32>(esp.separate, bodies * 1.05) } else { std.num.max<f32>(esp.separate * 0.55, bodies * 0.95) }
+                    if dist < near {
+                        let force = (near - dist) / near
+                        v.separate = sum(v.separate, times(tex_unit(d), force * force * 2.0 + force))
+                    }
+                    if other == mine && seen < ATTENTION {
+                        v.heading = sum(v.heading, speed(p, q))
+                        v.center = sum(v.center, position(p, q))
+                        v.equal += 1
+                        seen += 1
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------- events
+
+/// The sea has a 32-second cycle: first the neon shoal swirls,
+/// then, every so often, the shark goes hunting. Nobody gets eaten: the shoal escapes.
+pub const CYCLE: f32 = 32.0
+
+/// 1.0 while the shark is hunting.
+pub fn hunting(time: f32) -> f32 {
+    let t = std.f32.rem_euclid(time, CYCLE)
+    if t > 15.0 && t < 24.0 { 1.0 } else { 0.0 }
+}
+
+/// 1.0 while the neons swirl.
+pub fn spinning(time: f32) -> f32 {
+    let t = std.f32.rem_euclid(time, CYCLE)
+    if t < 13.0 { 1.0 } else { 0.0 }
+}
+
+// ---------------------------------------------------------------- body
+
+/// How much room a fish takes around its center. Long tails and wings take more.
+pub fn body_radius(p: [f32], o: u64) -> f32 {
+    let e = p[o + SPECIES].to_u64()
+    let factor: f32 = if e == VEIL { 0.66 } else if e == ANGELFISH { 0.52 } else if e == MANTA { 0.72 } else if e == SHARK { 0.48 } else { 0.42 }
+    p[o + SIZE] * factor
+}
+
+/// Only fish this size and up have their space defended by force.
+pub const STOUT: f32 = 1.25
+
+/// After everyone swims, separates big fish that ended up inside each other.
+/// The manta is flat: more fish fit above and below it.
+fn unstick(mut p: [f32], scenery: [f32], n: u64) {
+    for i in 0..n {
+        let o = i * STRIDE_LEN
+        if p[o + SIZE] < STOUT { continue }
+        for j in 0..n {
+            let q = j * STRIDE_LEN
+            if j == i || p[q + SIZE] < STOUT { continue }
+            let flat: f32 = if p[o + SPECIES].to_u64() == MANTA || p[q + SPECIES].to_u64() == MANTA { 2.0 } else { 1.0 }
+            let d = less(position(p, o), position(p, q))
+            d.y *= flat
+            let minimum = body_radius(p, o) + body_radius(p, q)
+            let d2 = dot(d, d)
+            if d2 >= minimum * minimum { continue }
+            let dist = std.f32.sqrt(d2)
+            let step = times(tex_unit(d), (minimum - dist) * 0.35)
+            // The smaller one yields more than the bigger one.
+            let weight = p[q + SIZE] / (p[o + SIZE] + p[q + SIZE])
+            p[o + PX] += step.x * weight * 2.0
+            p[o + PY] += step.y * weight * 2.0 / flat
+            p[o + PZ] += step.z * weight * 2.0
+        }
+        hold(scenery, mut p, o)
+    }
+}
+
+// ---------------------------------------------------------------- environment forces
+
+/// A push away from the glass, the sand and the surface, growing near the edge.
+fn glass(a: V3, margin: f32) -> V3 {
+    let f = V3 {}
+    let floor_top = height(a.x, a.z) + margin * 0.6
+    if a.x < -WIDTH + margin { f.x += (-WIDTH + margin - a.x) / margin }
+    if a.x > WIDTH - margin { f.x -= (a.x - (WIDTH - margin)) / margin }
+    if a.z < -DEPTH + margin { f.z += (-DEPTH + margin - a.z) / margin }
+    if a.z > DEPTH - margin { f.z -= (a.z - (DEPTH - margin)) / margin }
+    if a.y < floor_top + margin { f.y += (floor_top + margin - a.y) / margin }
+    if a.y > HEIGHT - margin { f.y -= (a.y - (HEIGHT - margin)) / margin }
+    f
+}
+
+/// Steers around rocks before hitting them, going around instead of backing up.
+fn stones(c: [f32], a: V3, v: V3, slack: f32) -> V3 {
+    let f = V3 {}
+    let front = sum(a, times(v, 0.5))
+    for k in 0..14u64 {
+        let q = k * 4
+        let d = less(front, V3 { x: c[q], y: c[q + 1], z: c[q + 2] })
+        let reach = c[q + 3] * 1.15 + slack
+        let d2 = dot(d, d)
+        if d2 >= reach * reach { continue }
+        let dist = std.f32.sqrt(d2)
+        let force = (reach - dist) / reach
+        f = sum(f, times(tex_unit(d), force * 3.0 + 0.4))
+        f.y += force * 1.5
+    }
+    f
+}
+
+/// Final guarantee: no fish goes through the glass or into a rock.
+fn hold(c: [f32], mut p: [f32], o: u64) {
+    let middle = p[o + SIZE] * 0.5
+    let a = position(p, o)
+    for k in 0..14u64 {
+        let q = k * 4
+        let center = V3 { x: c[q], y: c[q + 1], z: c[q + 2] }
+        let d = less(a, center)
+        let radius = c[q + 3] * 1.02
+        if dot(d, d) < radius * radius { a = sum(center, times(tex_unit(d), radius)) }
+    }
+    let lx = WIDTH - middle
+    let lz = DEPTH - middle
+    if a.x < -lx { a.x = -lx; if p[o + VX] < 0.0 { p[o + VX] = -p[o + VX] } }
+    if a.x > lx { a.x = lx; if p[o + VX] > 0.0 { p[o + VX] = -p[o + VX] } }
+    if a.z < -lz { a.z = -lz; if p[o + VZ] < 0.0 { p[o + VZ] = -p[o + VZ] } }
+    if a.z > lz { a.z = lz; if p[o + VZ] > 0.0 { p[o + VZ] = -p[o + VZ] } }
+    let floor_top = height(a.x, a.z) + middle * 0.5
+    let roof = HEIGHT - middle * 0.6
+    if a.y < floor_top { a.y = floor_top; if p[o + VY] < 0.0 { p[o + VY] = 0.0 } }
+    if a.y > roof { a.y = roof; if p[o + VY] > 0.0 { p[o + VY] = 0.0 } }
+    p[o + PX] = a.x
+    p[o + PY] = a.y
+    p[o + PZ] = a.z
+}
+
+// ---------------------------------------------------------------- food
+
+/// Each flake: x, y, z, how much is left (0 = empty).
+pub const FLAKES: u64 = 120
+pub const FOOD: u64 = FLAKES * 4
+
+/// A pinch of food around the point.
+pub fn feed(mut food: [f32], x: f32, y: f32, z: f32, seed: u32) {
+    if food.len < FOOD { return }
+    let s = seed.to_u64()
+    let slots: u64 = 0
+    for k in 0..FLAKES {
+        if slots >= 84 { break }
+        let q = k * 4
+        if food[q + 3] > 0.0 { continue }
+        food[q] = std.num.clamp<f32>(x + between(s, k, 1, -3.4, 3.4), -WIDTH + 0.5, WIDTH - 0.5)
+        food[q + 2] = std.num.clamp<f32>(z + between(s, k, 3, -2.2, 2.2), -DEPTH + 0.5, DEPTH - 0.5)
+        let floor_top = height(food[q], food[q + 2]) + 0.3
+        food[q + 1] = std.num.clamp<f32>(y + between(s, k, 2, -1.0, 2.4), floor_top, HEIGHT - 0.5)
+        food[q + 3] = 1.0
+        slots += 1
+    }
+}
+
+fn sink(mut food: [f32], time: f32, dt: f32) {
+    for k in 0..FLAKES {
+        let q = k * 4
+        if food[q + 3] <= 0.0 { continue }
+        let floor_top = height(food[q], food[q + 2]) + 0.12
+        if food[q + 1] > floor_top {
+            food[q] += std.f32.sin(time * 1.6 + k.to_f32() * 2.4) * 0.45 * dt
+            food[q + 2] += std.f32.cos(time * 1.2 + k.to_f32() * 1.7) * 0.3 * dt
+            let weight = 0.28 + (k % 7).to_f32() * 0.085
+            food[q + 1] = std.num.max<f32>(food[q + 1] - weight * dt, floor_top)
+            food[q + 3] -= 0.012 * dt
+        } else {
+            // On the ground the food falls apart.
+            food[q + 3] -= 0.09 * dt
+        }
+        if food[q + 3] < 0.0 { food[q + 3] = 0.0 }
+    }
+}
+
+/// The flake this fish wants; FLAKES when none is within reach.
+/// Each one has its own taste (a random draw per flake), or they would all go for the same one.
+fn sniff(food: [f32], a: V3, reach: f32, taste: u64) -> u64 {
+    let best: u64 = FLAKES
+    let note: f32 = 1.0e9
+    for k in 0..FLAKES {
+        let q = k * 4
+        if food[q + 3] <= 0.0 { continue }
+        let d = less(V3 { x: food[q], y: food[q + 1], z: food[q + 2] }, a)
+        let d2 = dot(d, d)
+        if d2 > reach * reach { continue }
+        let n = d2 + luck(taste, k, 3) * 14.0
+        if n < note { note = n; best = k }
+    }
+    best
+}
+
+// ---------------------------------------------------------------- scare
+
+/// Tapping the glass, or any burst: whoever is close darts away.
+pub fn scare(mut p: [f32], x: f32, y: f32, z: f32, radius: f32, force: f32) {
+    let center = V3 { x, y, z }
+    for i in 0..p.len / STRIDE_LEN {
+        let o = i * STRIDE_LEN
+        let d = less(position(p, o), center)
+        let dist = module(d)
+        if dist >= radius { continue }
+        let weight = 1.0 - dist / radius
+        let e = p[o + SPECIES].to_u64()
+        // The shark and the manta barely flinch.
+        let fear: f32 = if e >= SHARK { 0.25 } else { 1.0 }
+        let push = times(tex_unit(d), force * weight * fear)
+        p[o + VX] += push.x
+        p[o + VY] += push.y * 0.5
+        p[o + VZ] += push.z
+        p[o + FRIGHT] = std.num.max<f32>(p[o + FRIGHT], std.num.min<f32>(1.0, weight * 1.6 * fear))
+    }
+}
+
+// ---------------------------------------------------------------- the step
+
+/// Frame commands, written by JS:
+/// 0..3 origin of the mouse ray, 3..6 direction, 6 mode (0 nothing, 1 scare, 2 attract),
+/// 7 dt in seconds, 8 time in seconds.
+pub const INPUT: u64 = 9
+
+/// The two hunters, stored before updating the shoal.
+@derive(Copy)
+struct Threats {
+    shark: V3
+    manta: V3
+}
+
+fn threats(p: [f32], n: u64) -> Threats {
+    let a = Threats { shark: V3 { y: -100.0 }, manta: V3 { y: -100.0 } }
+    for i in 0..n {
+        let o = i * STRIDE_LEN
+        let e = p[o + SPECIES].to_u64()
+        if e == SHARK { a.shark = position(p, o) }
+        if e == MANTA { a.manta = position(p, o) }
+    }
+    a
+}
+
+/// The shark picks the middle of a shoal: the neons one time, the anthias the next.
+fn hunt_target(p: [f32], n: u64, time: f32) -> V3 {
+    let prey = if std.f32.rem_euclid(time, CYCLE * 2.0) < CYCLE { NEON } else { ANTHIAS }
+    let sum_pos = V3 {}
+    let count: u64 = 0
+    for i in 0..n {
+        let o = i * STRIDE_LEN
+        if p[o + SPECIES].to_u64() != prey { continue }
+        sum_pos = sum(sum_pos, position(p, o))
+        count += 1
+    }
+    if count == 0 { return V3 { y: 7.0 } }
+    times(sum_pos, 1.0 / count.to_f32())
+}
+
+fn move_fish(mut p: [f32], grid: [u32], mut food: [f32], scenery: [f32], e_: [f32], i: u64, scratches: Threats, hunt: V3) {
+    let o = i * STRIDE_LEN
+    let dt = e_[7]
+    let time = e_[8]
+    let e = p[o + SPECIES].to_u64()
+    let esp = species(e)
+    let a = position(p, o)
+    let v = speed(p, o)
+    let seed = p[o + SEED]
+    let big = e >= SHARK
+    let fright = p[o + FRIGHT]
+    // Negative hunger is a full belly: it passes in a few seconds.
+    let before_hunger = p[o + HUNGER]
+    let hunger = std.num.min<f32>(before_hunger + dt * (if before_hunger < 0.0 { 0.13 } else { 0.012 }), 1.0)
+    let accel = V3 {}
+
+    // A will of its own: two out-of-step sine waves, different for each fish.
+    let slot = p[o + SLOT] + dt * (0.5 + seed * 0.6)
+    p[o + SLOT] = slot
+    let desire = V3 {
+        x: std.f32.sin(slot * 1.3 + seed * 20.0)
+        y: std.f32.sin(slot * 0.9 + seed * 33.0) * 0.45
+        z: std.f32.cos(slot * 1.1 + seed * 11.0)
+    }
+    accel = sum(accel, times(desire, esp.wander))
+
+    if !big {
+        let neigh = look_around(p, grid, i, esp)
+        // The neighbor's scare reaches me, a little weaker: the wave through the shoal.
+        if neigh.alarm > 0.45 && neigh.alarm * 0.9 > fright { fright = neigh.alarm * 0.9 }
+        accel = sum(accel, times(neigh.separate, 7.0))
+        if neigh.equal > 0 {
+            let inv = 1.0 / neigh.equal.to_f32()
+            accel = sum(accel, times(less(times(neigh.heading, inv), v), esp.align))
+            accel = sum(accel, times(less(times(neigh.center, inv), a), esp.join))
+        }
+    }
+
+    let hurry_extra: f32 = 0.0
+
+    // Each species has its own corner.
+    accel.y += std.num.clamp<f32>(esp.height - a.y, -4.0, 4.0) * 0.28
+    if e == CLOWNFISH {
+        let cell = V3 { x: CELL_X, y: 3.8, z: CELL_Z + 0.8 }
+        let d = less(cell, a)
+        let far = module(d)
+        if far > 1.6 { accel = sum(accel, times(tex_unit(d), (far - 1.6) * 1.3)) }
+    }
+    if e == NEON {
+        // The small shoal strolls after a point that circles the tank.
+        let guide = V3 {
+            x: std.f32.sin(time * 0.17) * 11.0
+            y: 7.0 + std.f32.sin(time * 0.29) * 2.5
+            z: std.f32.cos(time * 0.23) * 4.0 + 1.0
+        }
+        if spinning(time) > 0.5 {
+            // Whirl: each one goes around a vertical axis, wider at the top than at the bottom.
+            let dx = a.x - guide.x * 0.35
+            let dz = a.z - 1.0
+            let r = std.f32.sqrt(dx * dx + dz * dz) + 0.001
+            let wanted = 2.2 + std.num.clamp<f32>(a.y - 4.0, 0.0, 6.0) * 0.45 + seed * 1.2
+            let pull = std.num.clamp<f32>(wanted - r, -3.0, 3.0) * 2.4
+            accel = sum(accel, V3 { x: dx / r * pull - dz / r * 7.0, y: (6.5 + (seed - 0.5) * 6.0 - a.y) * 0.9, z: dz / r * pull + dx / r * 7.0 })
+        } else {
+            accel = sum(accel, times(tex_unit(less(guide, a)), 1.1))
+        }
+    }
+    if e == ANTHIAS {
+        let guide = V3 {
+            x: -std.f32.sin(time * 0.11 + 1.0) * 12.0
+            y: 4.8 + std.f32.sin(time * 0.19) * 1.2
+            z: std.f32.sin(time * 0.15) * 4.0
+        }
+        accel = sum(accel, times(tex_unit(less(guide, a)), 0.9))
+    }
+    if e == SHARK {
+        // Patrols in an oval and, from time to time, charges the shoal.
+        let patrol = V3 { x: std.f32.sin(time * 0.14 + 4.0) * 14.0, y: 9.0, z: std.f32.cos(time * 0.14 + 4.0) * 5.0 }
+        let charge = hunting(time) > 0.5
+        let target = if charge { hunt } else { patrol }
+        accel = sum(accel, times(tex_unit(less(target, a)), if charge { 7.0 } else { 1.4 }))
+        if charge { hurry_extra = 1.0 }
+    }
+    if e == MANTA {
+        let route = V3 { x: std.f32.sin(time * 0.09) * 12.0, y: 10.2 + std.f32.sin(time * 0.2) * 1.0, z: std.f32.cos(time * 0.09) * 3.0 - 3.5 }
+        accel = sum(accel, times(less(route, a), 0.35))
+    }
+
+    // Fear of the big ones: the shoal opens up around them.
+    let hurry: f32 = hurry_extra
+    if !big {
+        let dt_ = less(a, scratches.shark)
+        let d = module(dt_)
+        let reach: f32 = if hunting(time) > 0.5 { 7.0 } else { 5.0 }
+        if d < reach {
+            let f = 1.0 - d / reach
+            accel = sum(accel, times(tex_unit(dt_), 30.0 * f))
+            hurry = std.num.max<f32>(hurry, f * 1.4)
+            if hunting(time) > 0.5 && d < 4.5 { fright = 1.0 }
+        }
+        let dr = less(a, scratches.manta)
+        let dd = module(dr)
+        if dd < 4.0 { accel = sum(accel, times(tex_unit(dr), 12.0 * (1.0 - dd / 4.0))) }
+    }
+
+    // Hunger: food is a contest. Each fish has its own moment to strike; otherwise
+    // it circles around, and whoever just ate backs off to chew.
+    if !big && fright < 0.5 && e != MANTA {
+        let taste = i + 11
+        let k = sniff(food, a, 6.0 + seed * 7.0, taste)
+        if k < FLAKES {
+            let q = k * 4
+            let d = less(V3 { x: food[q], y: food[q + 1], z: food[q + 2] }, a)
+            let dist = module(d)
+            // There are many neons: only some dare, or the food would be gone in an instant.
+            let bold = e != NEON || seed > 0.72
+            let boat = hunger > 0.85 || (bold && hunger > 0.05 && std.f32.sin(time * (1.3 + seed) + seed * 44.0) > 0.6)
+            if hunger < 0.0 {
+                accel = sum(accel, times(tex_unit(d), -5.0))
+                hurry = std.num.max<f32>(hurry, 0.4)
+            } else if boat {
+                let ir = tex_unit(d)
+                let quickness = std.num.min<f32>(esp.maximum * 0.85, 1.4 + dist * 2.4)
+                accel = sum(times(accel, 0.3), times(less(times(ir, quickness), v), 5.0))
+                hurry = std.num.max<f32>(hurry, 0.85)
+                // Whoever touches it with the mouth, at the front of the body, eats.
+                let mouth = less(d, times(tex_unit(v), p[o + SIZE] * 0.4))
+                if module(mouth) < 0.3 + p[o + SIZE] * 0.22 {
+                    food[q + 3] = 0.0
+                    hunger = -0.55
+                    p[o + EATEN] += 1.0
+                    fright = std.num.max<f32>(fright, 0.3)
+                }
+            } else {
+                // Circling: gets close, but keeps its distance and passes by sideways.
+                let ir = tex_unit(d)
+                let beside = V3 { x: -ir.z, y: 0.0, z: ir.x }
+                let side: f32 = if seed > 0.5 { 1.0 } else { -1.0 }
+                let wanted = 2.6 + seed * 2.4
+                accel = sum(accel, times(ir, std.num.clamp<f32>(dist - wanted, -3.0, 3.0) * 1.1))
+                accel = sum(accel, times(beside, side * 2.2))
+            }
+        }
+    }
+
+    // The owner's hand: the mouse is a ray going through the water.
+    if e_[6] > 0.5 && !big {
+        let origin = V3 { x: e_[0], y: e_[1], z: e_[2] }
+        let dir = V3 { x: e_[3], y: e_[4], z: e_[5] }
+        let t = std.num.max<f32>(dot(less(a, origin), dir), 0.0)
+        let outside = less(a, sum(origin, times(dir, t)))
+        let d = module(outside)
+        if e_[6] < 1.5 {
+            if d < 3.6 {
+                let f = 1.0 - d / 3.6
+                accel = sum(accel, times(tex_unit(outside), 40.0 * f))
+                hurry = std.num.max<f32>(hurry, f)
+            }
+        } else if d < 9.0 && d > 1.2 {
+            accel = sum(accel, times(tex_unit(outside), -5.0))
+        }
+    }
+
+    accel = sum(accel, times(glass(a, if big { 4.0 } else { 2.2 }), if big { 9.0 } else { 14.0 }))
+    accel = sum(accel, times(stones(scenery, a, v, p[o + SIZE] * 0.5 + 0.6), if big { 6.0 } else { 9.0 }))
+    // Fish prefer to swim horizontally.
+    accel.y -= v.y * 0.9
+
+    // Applies the force and fixes the speed: nobody stops or exceeds the maximum.
+    let fresh = sum(v, times(accel, dt))
+    let quickness = module(fresh)
+    let mood = std.num.max<f32>(fright, std.num.min<f32>(hurry, 1.0))
+    let roof = esp.cruise + (esp.maximum * (if e == SHARK { 1.6 } else { 1.0 }) - esp.cruise) * mood
+    let floor_top = esp.cruise * 0.45
+    let wanted_speed = esp.cruise * (0.85 + seed * 0.3) + (roof - esp.cruise) * mood
+    let adjusted = std.num.clamp<f32>(quickness + (wanted_speed - quickness) * std.num.min<f32>(dt * 1.4, 1.0), floor_top, roof + fright * 3.0)
+    fresh = times(tex_unit(fresh), adjusted)
+    fresh.y = std.num.clamp<f32>(fresh.y, -adjusted * 0.6, adjusted * 0.6)
+
+    // Turn: how much the heading changed in the horizontal plane.
+    let before = tex_unit(V3 { x: v.x, z: v.z })
+    let after = tex_unit(V3 { x: fresh.x, z: fresh.z })
+    let turn = std.num.clamp<f32>((before.z * after.x - before.x * after.z) / std.num.max<f32>(dt, 0.001), -4.0, 4.0)
+    p[o + TURN] += (turn - p[o + TURN]) * std.num.min<f32>(dt * 4.0, 1.0)
+
+    p[o + VX] = fresh.x
+    p[o + VY] = fresh.y
+    p[o + VZ] = fresh.z
+    p[o + PX] = a.x + fresh.x * dt
+    p[o + PY] = a.y + fresh.y * dt
+    p[o + PZ] = a.z + fresh.z * dt
+    p[o + FRIGHT] = std.num.max<f32>(fright - dt * 0.55, 0.0)
+    p[o + HUNGER] = hunger
+    let strain = std.num.clamp<f32>(adjusted / esp.maximum, 0.0, 1.0)
+    p[o + STRAIN] += (strain - p[o + STRAIN]) * std.num.min<f32>(dt * 3.0, 1.0)
+    // Tail beats per second grow with speed measured in body lengths per second.
+    let phase = p[o + PHASE] + dt * (2.2 + 2.3 * adjusted / p[o + SIZE])
+    p[o + PHASE] = if phase > 628.318 { phase - 628.318 } else { phase }
+    hold(scenery, mut p, o)
+}
+
+/// One whole frame of the sea.
+pub fn step(mut p: [f32], mut grid: [u32], mut food: [f32], scenery: [f32], input: [f32]) {
+    let n = p.len / STRIDE_LEN
+    if grid.len < BOXES + n || food.len < FOOD || scenery.len < SCENERY || input.len < INPUT { return }
+    assemble_grid(p, mut grid, n)
+    sink(mut food, input[8], input[7])
+    let scratches = threats(p, n)
+    let hunt = hunt_target(p, n, input[8])
+    for i in 0..n { move_fish(mut p, grid, mut food, scenery, input, i, scratches, hunt) }
+    unstick(mut p, scenery, n)
+}
+
+// ---------------------------------------------------------------- bubbles
+
+/// Each bubble: x, y, z, radius.
+pub const BUBBLES: u64 = 220
+
+/// Bubbles rise in columns from a few gaps, swaying and growing.
+pub fn bubble(mut b: [f32], time: f32, dt: f32) {
+    let gaps: [(f32, f32); 4] = [(-9.5, -2.0), (9.0, -3.5), (-13.0, 4.0), (3.0, -7.0)]
+    for k in 0..b.len / 4 {
+        let q = k * 4
+        if b[q + 3] <= 0.0 {
+            // Born staggered, so the column starts out full.
+            let f = gaps[k % 4]
+            let s = blend(k + 5)
+            b[q] = f.0 + between(s, k, 1, -0.25, 0.25)
+            b[q + 2] = f.1 + between(s, k, 2, -0.25, 0.25)
+            b[q + 1] = between(s, k, 3, 1.0, HEIGHT)
+            b[q + 3] = 0.03 + luck(s, k, 4) * luck(s, k, 5) * 0.16
+        }
+        let r = b[q + 3]
+        b[q + 1] += (1.3 + r * 9.0) * dt
+        b[q] += std.f32.sin(time * 4.0 + k.to_f32() * 1.7) * 0.5 * dt
+        b[q + 2] += std.f32.cos(time * 3.1 + k.to_f32() * 2.3) * 0.35 * dt
+        if b[q + 1] > HEIGHT - 0.1 {
+            let f = gaps[k % 4]
+            b[q] = f.0
+            b[q + 2] = f.1
+            b[q + 1] = height(f.0, f.1) + 0.2
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the door to JavaScript
+
+// What JS calls. Each door only forwards to the real Blood function, which the tests use.
+
+@export("aquarium_total")
+pub fn aquarium_total() -> u32 { total() }
+
+@export("aquarium_how_many")
+pub fn aquarium_how_many(i: u32) -> u32 { how_many(i) }
+
+@export("aquarium_height")
+pub fn aquarium_height(x: f32, z: f32) -> f32 { height(x, z) }
+
+@export("aquarium_scenery")
+pub fn aquarium_scenery(mut c: [f32], seed: u32) { assemble_scenery(mut c, seed) }
+
+@export("aquarium_populate")
+pub fn aquarium_populate(mut p: [f32], seed: u32) { populate(mut p, seed) }
+
+@export("aquarium_feed")
+pub fn aquarium_feed(mut food: [f32], x: f32, y: f32, z: f32, seed: u32) { feed(mut food, x, y, z, seed) }
+
+@export("aquarium_fright")
+pub fn aquarium_fright(mut p: [f32], x: f32, y: f32, z: f32, radius: f32, force: f32) { scare(mut p, x, y, z, radius, force) }
+
+@export("aquarium_step")
+pub fn aquarium_step(mut p: [f32], mut grid: [u32], mut food: [f32], scenery: [f32], input: [f32]) { step(mut p, mut grid, mut food, scenery, input) }
+
+@export("aquarium_bubbles")
+pub fn aquarium_bubbles(mut b: [f32], time: f32, dt: f32) { bubble(mut b, time, dt) }
+
+@export("aquarium_hunting")
+pub fn aquarium_hunting(time: f32) -> f32 { hunting(time) }
+
+/// Anchor: the compiler only keeps in the .wasm what the root can reach.
+@export("aquarium_root")
+pub fn root(connect: u32) -> u32 {
+    if connect == 0x424c_4431 {
+        let p: [f32; 16] = [0.0; 16]
+        let g: [u32; 1] = [0]
+        let c: [f32; 4] = [0.0; 4]
+        let scn: [f32; 4] = [0.0; 4]
+        let inp: [f32; 9] = [0.0; 9]
+        aquarium_populate(mut p, connect)
+        aquarium_scenery(mut scn, connect)
+        aquarium_step(mut p, mut g, mut c, scn, inp)
+        aquarium_feed(mut c, 0.0, 0.0, 0.0, connect)
+        aquarium_fright(mut p, 0.0, 0.0, 0.0, 0.0, 0.0)
+        aquarium_bubbles(mut c, 0.0, 0.0)
+        let _ = aquarium_hunting(0.0)
+        return aquarium_total() + aquarium_how_many(0) + aquarium_height(0.0, 0.0).to_u32()
+    }
+    0
+}

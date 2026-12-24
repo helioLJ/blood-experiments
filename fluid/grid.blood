@@ -1,0 +1,140 @@
+/// Where everything lives. JavaScript hands over ONE `[f32]` slice and Blood splits it into fields.
+///
+/// "MAC" (staggered) grid: ink and pressure sit at the center of each cell, the horizontal
+/// velocity `u` on the left face and the vertical `v` on the top face. That way the "how much
+/// comes in minus how much goes out" of a cell is exact, and pressure can truly zero it.
+namespace fluid
+
+/// Header: the first numbers of the slice are settings JS can write directly.
+pub const H_W: u64 = 0          // columns (includes the border)
+pub const H_H: u64 = 1          // rows (includes the border)
+pub const H_PERSIST: u64 = 2   // how much of the ink survives each frame (0.9 to 1)
+pub const H_VISC: u64 = 3      // viscosity (0 to 1)
+pub const H_GRAV: u64 = 4       // gravity on the ink
+pub const H_VORT: u64 = 5       // vorticity confinement (how much to reinforce the whirls)
+pub const H_WIND: u64 = 6      // wind coming in from the left (0 = closed box)
+pub const H_VERSION: u64 = 7     // changes when the walls change, so the GPU re-uploads
+pub const H_MIRROR: u64 = 8    // 1 = touches are mirrored left/right
+pub const H_FRAME: u64 = 9     // frame counter
+pub const H_ATTRACT_X: u64 = 10   // a point that pulls (the mouse's gravity in the galaxy)
+pub const H_ATTRACT_Y: u64 = 11
+pub const H_ATTRACT_F: u64 = 12   // strength of the pull (0 = none)
+pub const H_SCENE: u64 = 13
+pub const H_MATTER: u64 = 14   // 1 = there is ice, water, oil or smoke in the box
+pub const H_WAVES: u64 = 16     // explosion waves: 8 times (x, y, age, force, r, g, b, -)
+pub const HEADER: u64 = 96
+
+pub const VMAX: f32 = 9.0       // cells per frame; the limit that keeps everything stable
+pub const LEVELS: u64 = 4       // multigrid levels
+
+// Fields with one number per cell.
+pub const F_U: u64 = 0
+pub const F_V: u64 = 1
+pub const F_U1: u64 = 2
+pub const F_V1: u64 = 3
+pub const F_U2: u64 = 4
+pub const F_V2: u64 = 5
+pub const F_FREE: u64 = 6      // 1 = fluid, 0 = wall
+pub const F_NEAR: u64 = 7      // 1 = there is a wall nearby (transport has to check the path)
+pub const F_FU: u64 = 8         // 1 = face u may change with pressure
+pub const F_FV: u64 = 9
+pub const F_SOURCE: u64 = 10     // desired divergence: magnet, repulsor, drain, explosion
+pub const F_ROT: u64 = 11       // curl (vorticity)
+pub const F_DIST: u64 = 12      // distance (in cells) to the nearest wall; negative inside
+pub const FIELDS: u64 = 13
+// Then come: RGBA ink (a = heat), two ink scratch buffers, and the multigrid pyramid.
+
+@derive(Copy)
+pub struct Grid { pub w: u64, pub h: u64, pub n: u64 }
+
+@inline
+pub fn grid(c: [f32]) -> Grid {
+    let w = c[H_W].to_u64()
+    let h = c[H_H].to_u64()
+    Grid { w, h, n: w * h }
+}
+
+@inline
+pub fn field(g: Grid, f: u64) -> u64 { HEADER + f * g.n }
+
+@inline
+pub fn ink(g: Grid) -> u64 { HEADER + FIELDS * g.n }
+@inline
+pub fn ink1(g: Grid) -> u64 { ink(g) + 4 * g.n }
+@inline
+pub fn ink2(g: Grid) -> u64 { ink(g) + 8 * g.n }
+/// The reacting materials, four channels per cell: ice, water, flammable oil and smoke.
+@inline
+pub fn matter(g: Grid) -> u64 { ink(g) + 12 * g.n }
+@inline
+pub fn matter1(g: Grid) -> u64 { ink(g) + 16 * g.n }
+
+/// One multigrid level: half the resolution of the previous one, with p, scratch, right-hand side,
+/// weight (1 / neighbors) and residual.
+@derive(Copy)
+pub struct Level { pub w: u64, pub h: u64, pub p: u64, pub q: u64, pub b: u64, pub k: u64 }
+
+pub fn level(g: Grid, l: u64) -> Level {
+    let base = ink(g) + 20 * g.n
+    let w = g.w
+    let h = g.h
+    for i in 0..=l {
+        if i > 0 {
+            base += w * h * 4
+            w = (w - 2) / 2 + 2
+            h = (h - 2) / 2 + 2
+        }
+    }
+    Level { w, h, p: base, q: base + w * h, b: base + 2 * w * h, k: base + 3 * w * h }
+}
+
+pub fn total(w: u64, h: u64) -> u64 {
+    let g = Grid { w, h, n: w * h }
+    let ult = level(g, LEVELS - 1)
+    ult.p + ult.w * ult.h * 4
+}
+
+/// Does the slice already hold a built grid, and does it fit?
+pub fn ready(c: [f32]) -> bool {
+    if c.len() < HEADER || c[H_W] < 10.0 || c[H_H] < 10.0 { return false }
+    c.len() >= total(c[H_W].to_u64(), c[H_H].to_u64())
+}
+
+@export("fluid_size")
+pub fn fluid_size(w: u32, h: u32) -> u32 { total(w.to_u64(), h.to_u64()).to_u32() }
+
+/// Where the ink starts (RGBA per cell): the GPU reads straight from here, without a copy.
+@export("fluid_where_ink")
+pub fn fluid_where_ink(w: u32, h: u32) -> u32 {
+    let g = Grid { w: w.to_u64(), h: h.to_u64(), n: w.to_u64() * h.to_u64() }
+    ink(g).to_u32()
+}
+
+@export("fluid_where_wall_at")
+pub fn fluid_where_wall_at(w: u32, h: u32) -> u32 { (HEADER + F_DIST * w.to_u64() * h.to_u64()).to_u32() }
+
+@export("fluid_where_matter")
+pub fn fluid_where_matter(w: u32, h: u32) -> u32 {
+    let g = Grid { w: w.to_u64(), h: h.to_u64(), n: w.to_u64() * h.to_u64() }
+    matter(g).to_u32()
+}
+
+/// Prepares an empty grid: all fluid, with a wall border. `w - 2` and `h - 2` must be
+/// multiples of 8 so the multigrid can halve them.
+@export("fluid_start")
+pub fn fluid_start(mut c: [f32], w: u32, h: u32) { start(mut c, w.to_u64(), h.to_u64()) }
+
+pub fn start(mut c: [f32], w: u64, h: u64) {
+    if w < 10 || h < 10 || c.len < total(w, h) { return }
+    for i in 0..total(w, h) { c[i] = 0.0 }
+    c[H_W] = w.to_f32()
+    c[H_H] = h.to_f32()
+    c[H_PERSIST] = 0.992
+    c[H_VORT] = 0.25
+    let g = grid(c)
+    let free = field(g, F_FREE)
+    for y in 1..h - 1 { for x in 1..w - 1 { c[free + y * w + x] = 1.0 } }
+    let dist = field(g, F_DIST)
+    for i in 0..g.n { c[dist + i] = 100.0 }
+    rebuild_walls(mut c)
+}

@@ -1,0 +1,187 @@
+/// `crash`: 3D crash test of empty self-driving cars, compiled to WebAssembly.
+///
+/// Each car is a structure of NODES (point masses) linked by STRUTS (damped
+/// springs). When a strut stretches or shrinks beyond its yield limit, its
+/// rest length changes: the bodywork dents and stays dented. Struts past their
+/// rupture limit break, and that is how the hood, doors, bumpers and wheels come off.
+///
+/// JavaScript owns the memory and lends two slices on each call:
+///   `m: [f32]` positions, velocities, springs;  `k: [u32]` who links to whom.
+namespace crash
+
+pub const PI: f32 = 3.14159265
+
+// World capacities.
+pub const MAX_CARS: u64 = 40      // cars and cargo crates
+pub const MAX_NODES: u64 = 3200
+pub const MAX_STRUTS: u64 = 20000
+pub const MAX_TRIS: u64 = 5000
+pub const MAX_BLOCKS: u64 = 48
+pub const MAX_EVENTS: u64 = 256
+pub const MAX_CAND: u64 = 9000
+
+// Size of each record.
+pub const NODE_F: u64 = 14      // x y z, vx vy vz, 1/mass, radius, dent, rest xyz, mass
+pub const NODE_K: u64 = 4       // car, kind (0 bodywork, 1 wheel, 2 piece), piece
+pub const STRUT_F: u64 = 6     // current rest, original rest, stiffness, damping, yield, rupture
+pub const STRUT_K: u64 = 4     // node a, node b, flags, piece
+pub const TRI_K: u64 = 4      // node a, node b, node c, car
+pub const CAR_F: u64 = 30
+pub const CAR_K: u64 = 16
+pub const BLOCK_F: u64 = 16   // center, half sizes, axes u v w, visual
+pub const EVENT_F: u64 = 8   // kind, x y z, a b c, force
+
+// Where each table starts inside `m`.
+pub const M_GENERAL: u64 = 0
+pub const M_NODES: u64 = 32
+pub const M_STRUTS: u64 = M_NODES + MAX_NODES * NODE_F
+pub const M_CARS: u64 = M_STRUTS + MAX_STRUTS * STRUT_F
+pub const M_BLOCKS: u64 = M_CARS + MAX_CARS * CAR_F
+pub const M_EVENTS: u64 = M_BLOCKS + MAX_BLOCKS * BLOCK_F
+pub const M_CARGO: u64 = M_EVENTS + MAX_EVENTS * EVENT_F
+pub const CARGO_F: u64 = 114     // each car's box (only the truck uses it); see cargo.blood
+pub const M_END: u64 = M_CARGO + MAX_CARS * CARGO_F
+
+// Where each table starts inside `k`.
+pub const K_NODES: u64 = 32
+pub const K_STRUTS: u64 = K_NODES + MAX_NODES * NODE_K
+pub const K_TRIS: u64 = K_STRUTS + MAX_STRUTS * STRUT_K
+pub const K_CARS: u64 = K_TRIS + MAX_TRIS * TRI_K
+pub const K_CAND: u64 = K_CARS + MAX_CARS * CAR_K
+pub const K_END: u64 = K_CAND + MAX_CAND * 2
+
+// Counters at the start of `k`.
+pub const N_CARS: u64 = 0
+pub const N_NODES: u64 = 1
+pub const N_STRUTS: u64 = 2
+pub const N_TRIS: u64 = 3
+pub const N_BLOCKS: u64 = 4
+pub const N_EVENTS: u64 = 5
+pub const N_CAND: u64 = 6
+pub const N_STEPS: u64 = 7
+
+// Global settings at the start of `m`.
+pub const G_TIME: u64 = 0
+pub const G_GRAVITY: u64 = 1
+pub const G_GROUND: u64 = 2
+pub const G_EXPLOSIONS: u64 = 3   // 0 never, 1 rare, 2 normal, 3 always
+pub const G_DERBY: u64 = 4       // 1: the cars hunt each other
+pub const G_WICK: u64 = 5       // car (index + 1) of the scene's guaranteed explosion
+
+// State of a car (K_CARS + 7).
+pub const WHOLE: u32 = 0
+pub const IN_FLAMES: u32 = 1
+pub const EXPLODED: u32 = 2
+pub const LEAKING: u32 = 3
+pub const BURNED: u32 = 4
+
+/// A cargo crate is stored in the same table as the cars, with this kind.
+pub const BOX: u32 = 4
+
+// Flags of a strut.
+pub const BROKEN: u32 = 1
+pub const PLASTIC: u32 = 2
+pub const FIXATION: u32 = 4    // holds a piece or wheel: breaks by displacement in meters
+pub const DAMPEN: u32 = 8   // suspension
+
+// Kinds of event the page turns into sparks, glass, fire and sound.
+pub const EV_HIT: f32 = 1.0
+pub const EV_GLASS: f32 = 2.0
+pub const EV_RELEASED: f32 = 3.0
+pub const EV_FIRE: f32 = 4.0
+pub const EV_BOOM: f32 = 5.0
+pub const EV_LEAK: f32 = 6.0     // pierced tank
+pub const EV_LOAD: f32 = 7.0    // a crate left the box: a = its index, b = 1, c = truck
+
+@export("crash_size_f")
+pub fn crash_size_f() -> u32 { M_END.to_u32() }
+
+@export("crash_size_k")
+pub fn crash_size_k() -> u32 { K_END.to_u32() }
+
+/// Describes the tables so the page does not repeat numbers by hand.
+@export("crash_map")
+pub fn crash_map(mut o: [u32]) {
+    let v: [u64; 19] = [M_NODES, NODE_F, M_CARS, CAR_F, K_NODES, NODE_K, K_CARS, CAR_K, M_BLOCKS, BLOCK_F,
+        M_EVENTS, EVENT_F, MAX_CARS, M_STRUTS, STRUT_F, K_STRUTS, STRUT_K, M_CARGO, CARGO_F]
+    for i in 0..19u64 { if i < o.len { o[i] = v[i].to_u32() } }
+}
+
+/// Empties the world: no cars, no blocks, ground and gravity on.
+@export("crash_zero")
+pub fn crash_zero(mut m: [f32], mut k: [u32]) {
+    zero(mut m, mut k)
+}
+
+fn zero(mut m: [f32], mut k: [u32]) {
+    if m.len < M_END || k.len < K_END { return }
+    for i in 0..32u64 { m[i] = 0.0; k[i] = 0 }
+    m[G_GRAVITY] = 9.81
+    m[G_GROUND] = 1.0
+    m[G_EXPLOSIONS] = 2.0
+}
+
+pub fn event(mut m: [f32], mut k: [u32], kind: f32, x: f32, y: f32, z: f32, a: f32, b: f32, c: f32, force: f32) {
+    let n = k[N_EVENTS].to_u64()
+    if n >= MAX_EVENTS { return }
+    let p = M_EVENTS + n * EVENT_F
+    m[p] = kind
+    m[p + 1] = x; m[p + 2] = y; m[p + 3] = z
+    m[p + 4] = a; m[p + 5] = b; m[p + 6] = c
+    m[p + 7] = force
+    k[N_EVENTS] += 1
+}
+
+/// A still block (wall, barrier, ramp): a box rotated around y (`turn`) and
+/// tilted (`ramp`). `visual` only tells the page how to draw it.
+@export("crash_block")
+pub fn crash_block(mut m: [f32], mut k: [u32], x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32, turn: f32, ramp: f32, visual: f32) {
+    block(mut m, mut k, x, y, z, hx, hy, hz, turn, ramp, visual)
+}
+
+fn block(mut m: [f32], mut k: [u32], x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32, turn: f32, ramp: f32, visual: f32) {
+    let n = k[N_BLOCKS].to_u64()
+    if n >= MAX_BLOCKS { return }
+    let p = M_BLOCKS + n * BLOCK_F
+    let (sg, cg) = std.f32.sin_cos(turn)
+    let (sr, cr) = std.f32.sin_cos(ramp)
+    m[p] = x; m[p + 1] = y; m[p + 2] = z
+    m[p + 3] = hx; m[p + 4] = hy; m[p + 5] = hz
+    m[p + 6] = cg * cr; m[p + 7] = sr; m[p + 8] = sg * cr        // u axis (length)
+    m[p + 9] = -cg * sr; m[p + 10] = cr; m[p + 11] = -sg * sr    // v axis (up)
+    m[p + 12] = -sg; m[p + 13] = 0.0; m[p + 14] = cg              // w axis (width)
+    m[p + 15] = visual
+    k[N_BLOCKS] += 1
+}
+
+/// Anchor: the compiler only keeps in the .wasm what the root can reach.
+@export("crash_root")
+pub fn root(connect: u32) -> u32 {
+    if connect == 0x424c_4431 {
+        let m: [f32; 1] = [0.0]
+        let k: [u32; 1] = [0]
+        let o: [u32; 1] = [0]
+        crash_map(mut o)
+        crash_zero(mut m, mut k)
+        crash_block(mut m, mut k, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        let f: [f32; 1] = [0.0]
+        crash_mold(0, mut f)
+        crash_car(mut m, mut k, 0, 0.0, 0.0, 0.0, 0.0)
+        crash_step(mut m, mut k, 0.0, 0)
+        crash_detonate(mut m, mut k, 0)
+        crash_recycle(mut m, mut k, 0, 0.0, 0.0, 0.0, 0.0)
+        let slots: [f32; 3] = [0.0; 3]
+        let done: [f32; 3] = [0.0; 3]
+        let _ = crash_slots(0, mut slots)
+        let _ = crash_assemble(mut m, mut k, 0, slots, 0, mut done)
+        crash_start_now(mut m, mut k)
+        let _ = crash_roll(0, 0)
+        let pos: [f32; 3] = [0.0; 3]
+        let nor: [f32; 3] = [0.0; 3]
+        let est: [f32; 3] = [0.0; 3]
+        crash_skin(m, 0, k, f, f, k, k, f, f, mut pos, mut nor, mut est, k)
+        let _ = crash_energy(m, k)
+        return crash_size_f() + crash_size_k()
+    }
+    0
+}

@@ -1,0 +1,216 @@
+namespace aquarium
+
+fn fishes_n() -> u64 { total().to_u64() }
+
+/// Runs the sea for `frames` steps of 1/30 s, with no mouse.
+fn wheel(mut p: [f32], mut food: [f32], scenery: [f32], frames: u64, beginning: f32) {
+    let grid: Vec<u32> = Vec.filled(BOXES + fishes_n(), 0u32)
+    let input: Vec<f32> = Vec.filled(INPUT, 0.0)
+    for k in 0..frames {
+        input[7] = 1.0 / 30.0
+        input[8] = beginning + k.to_f32() / 30.0
+        step(mut p, mut grid.items.slice_mut(0, grid.len()), mut food, scenery, input)
+    }
+}
+
+fn fresh_sea(seed: u32, mut p: Vec<f32>, mut scenery: Vec<f32>) {
+    populate(mut p.items.slice_mut(0, p.len()), seed)
+    assemble_scenery(mut scenery.items.slice_mut(0, SCENERY), seed)
+}
+
+fn inside_glass(p: [f32]) -> bool {
+    for i in 0..p.len / STRIDE_LEN {
+        let o = i * STRIDE_LEN
+        if std.f32.abs(p[o + PX]) > WIDTH { return false }
+        if std.f32.abs(p[o + PZ]) > DEPTH { return false }
+        if p[o + PY] < 0.0 || p[o + PY] > HEIGHT { return false }
+    }
+    true
+}
+
+test "nobody goes through the glass, not even when scared" (seed: u64) {
+    let p: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    let s = (seed % 4_000_000).to_u32()
+    fresh_sea(s, mut p, mut c)
+    for round in 0..8u64 {
+        // Strong bursts in random places, including right against the glass.
+        let x = between(seed, round, 1, -WIDTH, WIDTH)
+        let y = between(seed, round, 2, 0.0, HEIGHT)
+        let z = between(seed, round, 3, -DEPTH, DEPTH)
+        scare(mut p.items.slice_mut(0, p.len()), x, y, z, 14.0, 60.0)
+        wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 15, round.to_f32())
+        assert inside_glass(p)
+    }
+}
+
+/// Distance to the nearest neighbor of the same species, for each neon.
+fn neighbors_more_next_ones(p: [f32]) -> Vec<f32> {
+    let output: Vec<f32> = []
+    let n = species(NEON).how_many
+    for i in 0..n {
+        let near: f32 = 1000.0
+        for j in 0..n {
+            if i == j { continue }
+            let d = module(less(position(p, i * STRIDE_LEN), position(p, j * STRIDE_LEN)))
+            if d < near { near = d }
+        }
+        output.push(near)
+    }
+    output
+}
+
+test "the shoal gathers but keeps its distance" {
+    let p: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea(7, mut p, mut c)
+    wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 300, 0.0)
+    let near = neighbors_more_next_ones(p)
+    let slack: u64 = 0
+    let together: u64 = 0
+    for d in near {
+        if d > 0.25 { slack += 1 }
+        if d < 1.6 { together += 1 }
+    }
+    assert slack > near.len() * 8 / 10
+    assert together > near.len() * 8 / 10
+}
+
+test "a hungry fish reaches the food" {
+    let p: Vec<f32> = Vec.filled(STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea(3, mut p, mut c)
+    p[PX] = -4.0
+    p[PY] = 7.0
+    p[PZ] = 0.0
+    p[HUNGER] = 1.0
+    feed(mut food.items.slice_mut(0, FOOD), 3.0, 8.0, 1.0, 1)
+    wheel(mut p.items.slice_mut(0, STRIDE_LEN), mut food.items.slice_mut(0, FOOD), c, 150, 0.0)
+    assert p[EATEN] >= 1.0
+    assert p[HUNGER] < 1.0
+}
+
+fn mean_distance(p: [f32], center: V3) -> f32 {
+    let sum_d: f32 = 0.0
+    let n: u64 = 0
+    for i in 0..p.len / STRIDE_LEN {
+        let d = module(less(position(p, i * STRIDE_LEN), center))
+        if d < 6.0 { sum_d += d; n += 1 }
+    }
+    sum_d / std.num.max<u64>(n, 1).to_f32()
+}
+
+test "a scare opens a hole in the shoal" {
+    let p: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea(11, mut p, mut c)
+    let center = position(p, 0)
+    let near: Vec<u64> = []
+    for i in 0..fishes_n() {
+        if module(less(position(p, i * STRIDE_LEN), center)) < 4.0 { near.push(i) }
+    }
+    let before: f32 = 0.0
+    for i in near { before += module(less(position(p, i * STRIDE_LEN), center)) }
+    scare(mut p.items.slice_mut(0, p.len()), center.x, center.y, center.z, 6.0, 14.0)
+    wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 12, 0.0)
+    let after: f32 = 0.0
+    for i in near { after += module(less(position(p, i * STRIDE_LEN), center)) }
+    assert near.len() > 5
+    assert after > before * 1.4
+}
+
+test "the same seed makes the same sea" (seed: u64) {
+    let s = (seed % 1000).to_u32()
+    let a: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let b: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea(s, mut a, mut c)
+    fresh_sea(s, mut b, mut c)
+    wheel(mut a.items.slice_mut(0, a.len()), mut food.items.slice_mut(0, FOOD), c, 20, 0.0)
+    wheel(mut b.items.slice_mut(0, b.len()), mut food.items.slice_mut(0, FOOD), c, 20, 0.0)
+    for i in 0..a.len() { assert a[i] == b[i] }
+}
+
+test "the scenery rocks sit on the sand and nobody lives inside them" {
+    let p: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea(2026, mut p, mut c)
+    wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 90, 0.0)
+    let inside: u64 = 0
+    for i in 0..fishes_n() {
+        for k in 0..14u64 {
+            let q = k * 4
+            let d = module(less(position(p, i * STRIDE_LEN), V3 { x: c[q], y: c[q + 1], z: c[q + 2] }))
+            if d < c[q + 3] * 0.9 { inside += 1 }
+        }
+    }
+    assert inside == 0
+}
+
+test "big fish do not pass through each other" (seed: u64) {
+    let p: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea((seed % 1000).to_u32(), mut p, mut c)
+    let inside: u64 = 0
+    let looked: u64 = 0
+    for round in 0..10u64 {
+        // Half the time with food in the water, which is when everyone gathers.
+        if round == 5 { feed(mut food.items.slice_mut(0, FOOD), 0.0, 8.0, 0.0, 1) }
+        wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 60, round.to_f32() * 2.0)
+        for i in 0..fishes_n() {
+            let o = i * STRIDE_LEN
+            if p[o + SIZE] < STOUT { continue }
+            for j in i + 1..fishes_n() {
+                let q = j * STRIDE_LEN
+                if p[q + SIZE] < STOUT { continue }
+                let d = less(position(p, o), position(p, q))
+                if p[o + SPECIES].to_u64() == MANTA || p[q + SPECIES].to_u64() == MANTA { d.y *= 2.0 }
+                looked += 1
+                if module(d) < (body_radius(p, o) + body_radius(p, q)) * 0.6 { inside += 1 }
+            }
+        }
+    }
+    // Fewer than one pair in four thousand ever overlaps deeply.
+    assert inside * 4000 < looked
+}
+
+test "food turns into a contest, not a clump" {
+    let p: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea(5, mut p, mut c)
+    wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 60, 14.0)
+    feed(mut food.items.slice_mut(0, FOOD), 0.0, 7.0, 0.0, 9)
+    wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 90, 16.0)
+    let glued: u64 = 0
+    let ate: u64 = 0
+    for i in 0..fishes_n() {
+        let o = i * STRIDE_LEN
+        if module(less(position(p, o), V3 { y: 6.0 })) < 1.6 { glued += 1 }
+        if p[o + EATEN] > 0.0 { ate += 1 }
+    }
+    assert ate > 8
+    assert glued < fishes_n() / 8
+}
+
+test "when the shark hunts, the scare runs through the shoal" {
+    let p: Vec<f32> = Vec.filled(fishes_n() * STRIDE_LEN, 0.0)
+    let c: Vec<f32> = Vec.filled(SCENERY, 0.0)
+    let food: Vec<f32> = Vec.filled(FOOD, 0.0)
+    fresh_sea(2026, mut p, mut c)
+    let peak: u64 = 0
+    for k in 0..18u64 {
+        wheel(mut p.items.slice_mut(0, p.len()), mut food.items.slice_mut(0, FOOD), c, 15, 15.0 + k.to_f32() * 0.5)
+        let n: u64 = 0
+        for i in 0..fishes_n() { if p[i * STRIDE_LEN + FRIGHT] > 0.5 { n += 1 } }
+        if n > peak { peak = n }
+    }
+    assert peak > 30
+}

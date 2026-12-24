@@ -1,0 +1,181 @@
+/// Who is in each scene: slots, starting places, kinds, colors and speeds.
+/// The page only shows the slots and returns the choice; the cars are built here.
+namespace crash
+
+pub const CROSSROADS: u32 = 0
+pub const FRONTAL: u32 = 1
+pub const PILEUP: u32 = 2
+pub const RAMP: u32 = 3
+pub const WALL: u32 = 4
+pub const SURPRISE: u32 = 4   // chosen kind: draws one of the four
+
+/// A participant's place. A `kmh` of zero is a stopped car.
+@derive(Copy)
+pub struct Slot {
+    x: f32 = 0.0
+    z: f32 = 0.0
+    ang: f32 = 0.0
+    kind: u32 = 0
+    color: u32 = 0
+    kmh: f32 = 0.0
+}
+
+pub fn how_many_slots(scene: u32) -> u32 {
+    if scene == CROSSROADS { return 4 }
+    if scene == FRONTAL { return 2 }
+    if scene == PILEUP || scene == RAMP { return 5 }
+    1
+}
+
+/// Slot `i` of a scene, with its factory choice.
+pub fn slot(scene: u32, i: u32) -> Slot {
+    if scene == CROSSROADS {
+        if i == 0 { return Slot { x: -20.0, z: 2.2, ang: 0.0, kind: SILK, color: 0, kmh: 75.0 } }
+        if i == 1 { return Slot { x: -2.2, z: -20.0, ang: PI * 0.5, kind: SUV, color: 1, kmh: 70.0 } }
+        if i == 2 { return Slot { x: 22.0, z: -0.8, ang: PI, kind: SPORTS, color: 1, kmh: 85.0 } }
+        return Slot { x: 1.6, z: 26.0, ang: -PI * 0.5, kind: TRUCK, color: 0, kmh: 75.0 }
+    }
+    if scene == FRONTAL {
+        if i == 0 { return Slot { x: -13.0, z: 0.15, ang: 0.0, kind: SILK, color: 0, kmh: 75.0 } }
+        return Slot { x: 13.0, z: -0.15, ang: PI, kind: SPORTS, color: 1, kmh: 75.0 }
+    }
+    if scene == PILEUP {
+        // Slot 0 is the one that crashes; 1 to 4 are the line, from last to first.
+        if i == 0 { return Slot { x: -32.0, z: 3.2, kind: TRUCK, color: 1, kmh: 80.0 } }
+        let t = if i == 1 { SILK } else if i == 2 { SPORTS } else if i == 3 { SILK } else { SUV }
+        return Slot { x: 0.0, z: if i % 2 == 0 { 3.0 } else { 3.3 }, kind: t, color: i }
+    }
+    if scene == RAMP {
+        if i == 0 { return Slot { x: -28.0, kind: SPORTS, color: 1, kmh: 90.0 } }
+        let x = 0.5 + (i - 1).to_f32() * 2.9
+        let ang = if i % 2 == 1 { PI * 0.5 } else { -PI * 0.5 }
+        return Slot { x: x, z: if i % 2 == 0 { 0.3 } else { -0.2 }, ang: ang, kind: if i == 3 { SUV } else { SILK }, color: i }
+    }
+    Slot { x: -11.0, kind: SILK, color: 0, kmh: 85.0 }
+}
+
+/// Half the length of a kind, bumpers included.
+fn middle_length(kind: u32) -> f32 {
+    let mo = mold(kind)
+    (mo.x[mo.n - 1] - mo.x[0]) * 0.5 + 0.15
+}
+
+/// One of the kinds marked in `mask` (one bit per kind; empty means all).
+pub fn roll(mask: u32, seed: u32) -> u32 {
+    let m = if mask & 15 == 0 { 15 } else { mask & 15 }
+    let count: u32 = 0
+    for t in 0..4u32 { if m & (1 << t) != 0 { count += 1 } }
+    let drawn_random = std.f32.min((luck(seed) * 0.5 + 0.5) * count.to_f32(), count.to_f32() - 0.5)
+    let remain: u32 = 0
+    for t in 0..4u32 {
+        if m & (1 << t) == 0 { continue }
+        if remain.to_f32() + 1.0 > drawn_random { return t }
+        remain += 1
+    }
+    0
+}
+
+/// Places the participants, stopped, in position. `choice` has (kind, color, km/h) per slot;
+/// `output` returns (car index, kind, color) per slot. Returns how many got in.
+fn assemble_cast(mut m: [f32], mut k: [u32], scene: u32, choice: [f32], seed: u32, mut output: [f32]) -> u32 {
+    let n = how_many_slots(scene)
+    if choice.len < n.to_u64() * 3 || output.len < n.to_u64() * 3 { return 0 }
+    // Pileup line: each one stands right behind the previous, according to its own size.
+    let line_front: f32 = 14.0
+    let places: [f32; 5] = [0.0; 5]
+    let kinds: [u32; 5] = [0; 5]
+    for i in 0..n {
+        let want = choice[i.to_u64() * 3].to_u32()
+        kinds[i.to_u64()] = if want >= SURPRISE { roll(15, seed * 31 + i * 7 + 1) } else { want }
+    }
+    if scene == PILEUP {
+        let x = line_front
+        for j in 1..5u64 {
+            let i = 5 - j
+            places[i] = x - middle_length(kinds[i])
+            x = places[i] - middle_length(kinds[i]) - 0.9
+        }
+        places[0] = x - middle_length(kinds[0]) - 15.0
+    }
+    let entered: u32 = 0
+    for i in 0..n {
+        let v = slot(scene, i)
+        let j = i.to_u64()
+        let kind = kinds[j]
+        let kmh = if v.kmh > 0.0 { std.f32.clamp(choice[j * 3 + 2], 20.0, 200.0) } else { 0.0 }
+        let x = if scene == PILEUP { places[j] } else { v.x }
+        let z = v.z
+        // Where both sides move, the faster one starts from farther away.
+        if scene == CROSSROADS || scene == FRONTAL {
+            let far_away = std.f32.clamp(kmh / v.kmh, 0.0, 3.0)
+            let minimum = middle_length(kind) + 4.0
+            let (dx, dz) = (std.f32.abs(v.x), std.f32.abs(v.z))
+            if dx > dz { x = v.x / dx * std.f32.clamp(dx * far_away, minimum, 55.0) }
+            else { z = v.z / dz * std.f32.clamp(dz * far_away, minimum, 55.0) }
+        }
+        let c = create(mut m, mut k, kind, x, z, v.ang, 0.0)
+        if c == 255 { continue }
+        let f = M_CARS + c.to_u64() * CAR_F
+        m[f + 28] = kmh / 3.6
+        // At the crossroads the driver still brakes; in the tests nobody lifts off.
+        k[K_CARS + c.to_u64() * CAR_K + 15] = if scene == CROSSROADS { 0 } else { 1 }
+        output[j * 3] = c.to_f32()
+        output[j * 3 + 1] = kind.to_f32()
+        output[j * 3 + 2] = choice[j * 3 + 1]
+        entered += 1
+    }
+    entered
+}
+
+/// Starts the cars: each car with a set speed drives off.
+fn wide(mut m: [f32], mut k: [u32]) {
+    if m.len < M_END || k.len < K_END { return }
+    for c in 0..k[N_CARS].to_u64() {
+        let f = M_CARS + c * CAR_F
+        let q = K_CARS + c * CAR_K
+        let vel = m[f + 28]
+        if vel <= 0.0 || k[q] == BOX { continue }
+        m[f + 28] = 0.0
+        m[f + 6] = vel
+        k[q + 13] = 1
+        let base = k[q + 1].to_u64()
+        for n in base..base + k[q + 2].to_u64() {
+            let p = M_NODES + n * NODE_F
+            m[p + 3] = vel * m[f + 13]
+            m[p + 5] = vel * m[f + 14]
+        }
+        refresh_car(mut m, k, c)
+        cargo_pack(mut m, k, c)
+    }
+}
+
+/// The factory choice of each slot in `output` (kind, color, km/h).
+fn factory(scene: u32, mut output: [f32]) -> u32 {
+    let n = how_many_slots(scene)
+    for i in 0..n {
+        let v = slot(scene, i)
+        let j = i.to_u64() * 3
+        if j + 2 < output.len { output[j] = v.kind.to_f32(); output[j + 1] = v.color.to_f32(); output[j + 2] = v.kmh }
+    }
+    n
+}
+
+@export("crash_slots")
+pub fn crash_slots(scene: u32, mut output: [f32]) -> u32 {
+    factory(scene, mut output)
+}
+
+@export("crash_assemble")
+pub fn crash_assemble(mut m: [f32], mut k: [u32], scene: u32, choice: [f32], seed: u32, mut output: [f32]) -> u32 {
+    assemble_cast(mut m, mut k, scene, choice, seed, mut output)
+}
+
+@export("crash_start_now")
+pub fn crash_start_now(mut m: [f32], mut k: [u32]) {
+    wide(mut m, mut k)
+}
+
+@export("crash_roll")
+pub fn crash_roll(mask: u32, seed: u32) -> u32 {
+    roll(mask, seed)
+}

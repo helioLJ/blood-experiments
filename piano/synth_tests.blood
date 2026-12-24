@@ -1,0 +1,99 @@
+namespace piano
+
+const RATE: f32 = 48000.0
+
+fn fresh() -> Vec<f32> {
+    let s: Vec<f32> = Vec.filled(STATE, 0.0)
+    prepare(mut s.items.slice_mut(0, STATE), RATE)
+    s
+}
+
+/// Plays `blocks` blocks of 128 samples and returns the left channel plus the right one.
+fn record(mut s: Vec<f32>, ag: Vec<f32>, playing: u32, blocks: u64) -> Vec<f32> {
+    let output: Vec<f32> = Vec.with_capacity(blocks * 128)
+    let e: Vec<f32> = Vec.filled(128, 0.0)
+    let d: Vec<f32> = Vec.filled(128, 0.0)
+    for _ in 0..blocks {
+        block(mut s.items.slice_mut(0, STATE), ag.view_of(), playing, 1.0, mut e.items.slice_mut(0, 128), mut d.items.slice_mut(0, 128))
+        for i in 0..128u64 { output.push((e[i] + d[i]) * 0.5) }
+    }
+    output
+}
+
+fn energy(sound: Vec<f32>, hz: f32) -> f32 {
+    let re: f32 = 0.0
+    let im: f32 = 0.0
+    for i in 0..sound.len() {
+        let w = std.f32.TAU * hz * i.to_f32() / RATE
+        let lookahead = 0.5 - 0.5 * std.f32.cos(std.f32.TAU * i.to_f32() / sound.len().to_f32())
+        re += sound[i] * lookahead * std.f32.cos(w)
+        im += sound[i] * lookahead * std.f32.sin(w)
+    }
+    re * re + im * im
+}
+
+fn peak_level(sound: Vec<f32>) -> f32 {
+    let m: f32 = 0.0
+    for x in sound { m = std.f32.max(m, std.f32.abs(x)) }
+    m
+}
+
+fn empty() -> Vec<f32> { Vec.filled(SCHEDULE, 0.0) }
+
+test "middle A sounds at 440 Hz" {
+    let s = fresh()
+    let ag = empty()
+    key(mut s.items.slice_mut(0, STATE), 69, 0.7)
+    let sound = record(mut s, ag, 0, 100)
+    let best: f32 = 0.0
+    let where: f32 = 0.0
+    for k in 0..81u64 {
+        let hz = 420.0 + k.to_f32() * 0.5
+        let e = energy(sound, hz)
+        if e > best { best = e; where = hz }
+    }
+    assert std.f32.abs(where - 440.0) <= 1.5
+}
+
+test "each octave doubles the frequency and higher strings are stiffer" {
+    assert std.f32.abs(frequency(81.0) - 880.0) < 0.01
+    assert std.f32.abs(frequency(21.0) - 27.5) < 0.001
+    assert inharmonicity(96.0) > inharmonicity(60.0) * 4.0
+}
+
+test "a handful of strong keys with pedal stays stable and never clips" {
+    let s = fresh()
+    let ag = empty()
+    pedal_alive(mut s.items.slice_mut(0, STATE), 1)
+    for k in 0..90u32 { key(mut s.items.slice_mut(0, STATE), 28 + k % 70, 1.0) }
+    let sound = record(mut s, ag, 0, 200)
+    for x in sound { assert std.f32.is_finite(x) }
+    assert peak_level(sound) > 0.2 && peak_level(sound) <= 1.0
+}
+
+test "releasing the key leads to silence" {
+    let s = fresh()
+    let ag = empty()
+    key(mut s.items.slice_mut(0, STATE), 48, 0.9)
+    let before = peak_level(record(mut s, ag, 0, 100))
+    loose(mut s.items.slice_mut(0, STATE), 48)
+    let _ = record(mut s, ag, 0, 1600)
+    let after = peak_level(record(mut s, ag, 0, 100))
+    assert before > 0.02
+    assert after < 0.0005
+    assert sounding(s.view_of()) == 0
+}
+
+test "the pedal holds the note the damper would stop" {
+    let ag = empty()
+    let released = fresh()
+    key(mut released.items.slice_mut(0, STATE), 60, 0.8)
+    loose(mut released.items.slice_mut(0, STATE), 60)
+    let stuck = fresh()
+    pedal_alive(mut stuck.items.slice_mut(0, STATE), 1)
+    key(mut stuck.items.slice_mut(0, STATE), 60, 0.8)
+    loose(mut stuck.items.slice_mut(0, STATE), 60)
+    let _ = record(mut released, ag, 0, 250)
+    let _ = record(mut stuck, ag, 0, 250)
+    assert peak_level(record(mut stuck, ag, 0, 50)) > peak_level(record(mut released, ag, 0, 50)) * 4.0
+}

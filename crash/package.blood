@@ -1,0 +1,8 @@
+/// `crash`: 3D crash test. The deformable physics runs in WebAssembly; the page only draws.
+Package {
+    name: "crash"
+    toolchain: "0.0.20"
+    entry: "crash.root"
+    caps: []
+    ffi: Ffi { symbols: ["crash_*"] }
+}

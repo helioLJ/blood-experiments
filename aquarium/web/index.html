@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en-US">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Aquarium in Blood</title>
+<style>
+  :root { --ink: #eaf6f8; --weak: #eaf6f8a8; --glass: #04182680; --line: #ffffff1f; --accent: #7fe8dc; --over: #04202a; --source: ui-rounded, "SF Pro Rounded", system-ui, sans-serif }
+  body.blood { --ink: #f2eee8; --weak: #9b9692; --glass: #0c0b0ce8; --line: #f2eee822; --accent: #da203b; --over: #0c0b0c; --source: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace }
+  * { box-sizing: border-box }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03101c; color: var(--ink); font: 13px/1.5 var(--source) }
+  body.blood { background: #0c0b0c }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair }
+  header { position: fixed; top: 24px; left: 28px; pointer-events: none; text-shadow: 0 1px 12px #000a; max-width: min(560px, 70vw) }
+  h1 { margin: 0 0 4px; font-size: 25px; font-weight: 650; letter-spacing: .01em }
+  body.blood h1 { color: var(--accent); text-transform: uppercase; letter-spacing: .06em; font-size: 21px; text-shadow: none }
+  #tip { margin: 0; color: var(--ink); opacity: .82 }
+  body.blood #tip { color: var(--weak); opacity: 1 }
+  body.blood header { max-width: min(640px, 70vw) }
+  nav { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; width: max-content; max-width: calc(100vw - 24px) }
+  .group { display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: var(--glass); border: 1px solid var(--line); backdrop-filter: blur(14px) }
+  button { font: inherit; color: var(--weak); background: none; border: 0; border-radius: 999px; padding: 6px 13px; cursor: pointer; white-space: nowrap }
+  button:hover { color: var(--ink) }
+  button[aria-pressed="true"] { background: var(--accent); color: var(--over); font-weight: 650 }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+  body.blood .group, body.blood button, body.blood #chip { border-radius: 2px }
+  .label { padding: 6px 4px 6px 10px; color: var(--weak); opacity: .75 }
+  #chip { position: fixed; top: 24px; right: 28px; display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 14px; background: var(--glass); border: 1px solid var(--line); border-radius: 999px; backdrop-filter: blur(14px) }
+  #chip[hidden] { display: none }
+  #loose { color: var(--accent) }
+  footer { position: fixed; right: 14px; bottom: 10px; font-size: 12px; color: var(--ink); padding: 3px 10px; border-radius: 6px; background: var(--glass); pointer-events: none }
+  canvas { opacity: 0; transition: opacity .7s }
+  body.ready canvas { opacity: 1 }
+  #wait { position: fixed; inset: 0; display: grid; place-items: center; color: var(--weak); pointer-events: none; transition: opacity .5s }
+  body.ready #wait { opacity: 0 }
+  #name { position: fixed; left: 0; top: 0; padding: 2px 10px; border-radius: 999px; background: var(--glass); border: 1px solid var(--line); pointer-events: none; white-space: nowrap }
+  body.blood #name { border-radius: 2px }
+  #name[hidden] { display: none }
+  #caca { position: fixed; left: 50%; bottom: 74px; transform: translateX(-50%); white-space: nowrap; letter-spacing: .06em; opacity: 0; transition: opacity .6s; pointer-events: none; font-size: 16px; font-weight: 600; color: #fff; padding: 6px 16px; border-radius: 999px; background: #04121ce0; border: 1px solid #ffd27a }
+  #caca.on { opacity: .95 }
+  body.blood #caca { color: #f4efe8; border-radius: 2px; background: #0c0b0cf2; border: 2px solid var(--accent) }
+  @media (max-width: 1300px) { footer { display: none } }
+  @media (max-width: 640px) { header { top: 12px; left: 14px } #chip { top: auto; bottom: 120px; right: 12px } nav { bottom: 10px } }
+</style>
+<canvas id="screen"></canvas>
+<div id="wait">Filling the tank…</div>
+<div id="name" hidden></div>
+<div id="hunt">the shark is hunting</div>
+<header>
+  <h1>Aquarium</h1>
+  <p id="tip">Click the water to feed them, a fish to follow it, twice to tap the glass. Drag to orbit, hover to see a name.</p>
+</header>
+<div id="chip" hidden><span id="who"></span><button id="loose">release (Esc)</button></div>
+<nav>
+  <div class="group" role="group" aria-label="Visual">
+    <button data-key="blood" data-value="0" aria-pressed="true">Reef</button>
+    <button data-key="blood" data-value="1" aria-pressed="false">Blood</button>
+  </div>
+  <div class="group" role="group" aria-label="Time">
+    <button data-key="night" data-value="0" aria-pressed="true">Day</button>
+    <button data-key="night" data-value="1" aria-pressed="false">Night</button>
+  </div>
+  <div class="group" role="group" aria-label="Mouse">
+    <span class="label">Mouse</span>
+    <button data-key="attract" data-value="0" aria-pressed="true">scatter</button>
+    <button data-key="attract" data-value="1" aria-pressed="false">attract</button>
+  </div>
+  <div class="group"><button id="glass">Tap the glass</button></div>
+</nav>
+<footer id="count"></footer>
+<!--SCRIPT-->
+</html>

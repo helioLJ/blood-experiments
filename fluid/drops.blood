@@ -1,0 +1,559 @@
+/// The "Blood" scene: a liquid of drops that attract each other, like the one on the language's site.
+///
+/// Each drop stores x, y, velocity and the previous position. The method is "double density
+/// relaxation" (Clavet, 2005): crowded drops push their neighbors, lonely ones are
+/// pulled back. Surface tension, splashes and loose beads all come from that.
+namespace fluid
+
+pub const PER_DROP: u64 = 6
+
+/// Neighborhood grid: side `r`, a count per cell followed by the drops in order.
+/// `s` needs `cells + 1 + drops` numbers.
+@derive(Copy)
+struct Neighbors { cols: u64, lins: u64, side: f32 }
+
+fn neighbors(c: [f32], r: f32) -> Neighbors {
+    Neighbors { cols: (c[H_W] / r).to_u64() + 1, lins: (c[H_H] / r).to_u64() + 1, side: r }
+}
+
+@inline
+fn cell(z: Neighbors, x: f32, y: f32) -> (u64, u64) {
+    let cx = std.num.min<u64>((std.f32.max(x, 0.0) / z.side).to_u64(), z.cols - 1)
+    let cy = std.num.min<u64>((std.f32.max(y, 0.0) / z.side).to_u64(), z.lins - 1)
+    (cx, cy)
+}
+
+fn tidy(p: [f32], mut s: [u32], z: Neighbors, n: u64) {
+    let cells = z.cols * z.lins
+    for i in 0..=cells { s[i] = 0 }
+    for i in 0..n {
+        let (x, y) = cell(z, p[i * PER_DROP], p[i * PER_DROP + 1])
+        s[y * z.cols + x] += 1
+    }
+    let sum: u32 = 0
+    for i in 0..cells {
+        sum += s[i]
+        s[i] = sum
+    }
+    s[cells] = sum
+    for i in 0..n {
+        let (x, y) = cell(z, p[i * PER_DROP], p[i * PER_DROP + 1])
+        let k = y * z.cols + x
+        s[k] -= 1
+        s[cells + 1 + s[k].to_u64()] = i.to_u32()
+    }
+}
+
+@export("fluid_drops_memory")
+pub fn fluid_drops_memory(c: [f32], r: f32, n: u32) -> u32 {
+    if c.len < HEADER || r < 2.0 { return 0 }
+    let z = neighbors(c, r)
+    (z.cols * z.lins + 1 + n.to_u64()).to_u32()
+}
+
+/// One big mass in the middle and a few loose drops around it.
+@export("fluid_drops_start")
+pub fn fluid_drops_start(c: [f32], mut p: [f32], r: f32) {
+    if c.len < HEADER { return }
+    let (cx, cy) = (c[H_W] * 0.5, c[H_H] * 0.5)
+    let n = p.len() / PER_DROP
+    let loose_ones = n / 10
+    for i in 0..n {
+        let b = i * PER_DROP
+        let (x, y): (f32, f32) = (0.0, 0.0)
+        if i >= loose_ones {
+            // Sunflower spiral: spreads evenly, without rows.
+            let k = (i - loose_ones).to_f32()
+            let (sa, ca) = std.f32.sin_cos(k * 2.399963)
+            let radius = std.f32.sqrt(k) * r * 0.25
+            x = cx + ca * radius * 1.3
+            y = cy + sa * radius * 0.85
+        } else {
+            let group = (i % 5).to_f32()
+            let (ga, gc) = std.f32.sin_cos(group * 1.257 + 0.4)
+            let (sa, ca) = std.f32.sin_cos(i.to_f32() * 2.399963)
+            let radius = std.f32.sqrt((i / 5).to_f32()) * r * (0.12 + group * 0.035)
+            x = cx + gc * c[H_H] * 0.5 + ca * radius
+            y = cy + ga * c[H_H] * 0.3 + sa * radius
+        }
+        p[b] = limit(x, 4.0, c[H_W] - 5.0)
+        p[b + 1] = limit(y, 4.0, c[H_H] - 5.0)
+        p[b + 2] = (p[b + 1] - cy) / cy * 0.7
+        p[b + 3] = -(p[b] - cx) / cx * 0.7
+        p[b + 4] = p[b]
+        p[b + 5] = p[b + 1]
+    }
+}
+
+fn wall_at(c: [f32], g: Grid, x: f32, y: f32) -> bool {
+    let k = limit(x, 0.0, g.w.to_f32() - 1.0).to_u64()
+    let j = limit(y, 0.0, g.h.to_f32() - 1.0).to_u64()
+    c[field(g, F_FREE) + j * g.w + k] == 0.0
+}
+
+/// One step of the drops. `r` is the reach between drops; `weight` = 1 turns gravity on.
+@export("fluid_drops_step")
+pub fn fluid_drops_step(c: [f32], mut p: [f32], mut s: [u32], r: f32, weight: f32) {
+    if c.len < HEADER || r < 2.0 { return }
+    let g = grid(c)
+    let n = p.len() / PER_DROP
+    let z = neighbors(c, r)
+    if c.len < total(g.w, g.h) || s.len() < z.cols * z.lins + 1 + n { return }
+    let (cx, cy) = (g.w.to_f32() * 0.5, g.h.to_f32() * 0.5)
+    for _ in 0..2u64 {
+        tidy(p, mut s, z, n)
+        for i in 0..n {
+            let b = i * PER_DROP
+            // Without gravity, a slight pull to the center keeps the blob on screen.
+            if weight > 0.0 {
+                p[b + 3] += 0.11 * weight
+            } else {
+                // A loose elastic: splashes fly, stop in the air and come back.
+                p[b + 2] += (cx - p[b]) * 0.00035
+                p[b + 3] += (cy * 0.96 - p[b + 1]) * 0.0009
+            }
+        }
+        viscosity(mut p, s, z, n, r)
+        for i in 0..n {
+            let b = i * PER_DROP
+            let vx = limit(p[b + 2], -r * 0.6, r * 0.6)
+            let vy = limit(p[b + 3], -r * 0.6, r * 0.6)
+            p[b + 4] = p[b]
+            p[b + 5] = p[b + 1]
+            p[b] += vx
+            p[b + 1] += vy
+        }
+        tidy(p, mut s, z, n)
+        relax(mut p, s, z, n, r)
+        for i in 0..n {
+            let b = i * PER_DROP
+            let (x, y) = (p[b], p[b + 1])
+            let px = limit(x, 3.0, g.w.to_f32() - 4.0)
+            let py = limit(y, 3.0, g.h.to_f32() - 4.0)
+            if wall_at(c, g, px, py) {
+                px = p[b + 4]
+                py = p[b + 5]
+            }
+            p[b] = px
+            p[b + 1] = py
+            p[b + 2] = (px - p[b + 4]) * 0.992
+            p[b + 3] = (py - p[b + 5]) * 0.992
+        }
+    }
+}
+
+/// Applies density relaxation to each drop and its neighbors.
+fn relax(mut p: [f32], s: [u32], z: Neighbors, n: u64, r: f32) {
+    let cells = z.cols * z.lins
+    let near: [u32; 64] = [0; 64]
+    let dist: [f32; 64] = [0.0; 64]
+    for i in 0..n {
+        let b = i * PER_DROP
+        let (x, y) = (p[b], p[b + 1])
+        let (kx, ky) = cell(z, x, y)
+        let m: u64 = 0
+        let rho: f32 = 0.0
+        let rho_near: f32 = 0.0
+        for j in (if ky > 0 { ky - 1 } else { 0 })..std.num.min<u64>(ky + 2, z.lins) {
+            for k in (if kx > 0 { kx - 1 } else { 0 })..std.num.min<u64>(kx + 2, z.cols) {
+                let cell_id = j * z.cols + k
+                for at in s[cell_id].to_u64()..s[cell_id + 1].to_u64() {
+                    let o = s[cells + 1 + at].to_u64()
+                    if o == i || m >= 64 { continue }
+                    let dx = p[o * PER_DROP] - x
+                    let dy = p[o * PER_DROP + 1] - y
+                    let d2 = dx * dx + dy * dy
+                    if d2 >= r * r { continue }
+                    let d = std.f32.sqrt(d2)
+                    let q = 1.0 - d / r
+                    rho += q * q
+                    rho_near += q * q * q
+                    near[m] = o.to_u32()
+                    dist[m] = d
+                    m += 1
+                }
+            }
+        }
+        let pressure = 0.022 * (rho - 4.2)
+        let pressure_near = 0.05 * rho_near
+        let (tx, ty): (f32, f32) = (0.0, 0.0)
+        for a in 0..m {
+            let o = near[a].to_u64() * PER_DROP
+            let d = dist[a]
+            if d < 0.0001 { continue }
+            let q = 1.0 - d / r
+            let offset_by = limit((pressure * q + pressure_near * q * q) * r * 0.5, -r * 0.08, r * 0.08)
+            let ux = (p[o] - x) / d * offset_by * 0.5
+            let uy = (p[o + 1] - y) / d * offset_by * 0.5
+            p[o] += ux
+            p[o + 1] += uy
+            tx -= ux
+            ty -= uy
+        }
+        p[b] += tx
+        p[b + 1] += ty
+    }
+}
+
+/// Neighboring drops tend to move together: that is what gives the look of a thick liquid.
+fn viscosity(mut p: [f32], s: [u32], z: Neighbors, n: u64, r: f32) {
+    let cells = z.cols * z.lins
+    for i in 0..n {
+        let b = i * PER_DROP
+        let (x, y) = (p[b], p[b + 1])
+        let (kx, ky) = cell(z, x, y)
+        for j in (if ky > 0 { ky - 1 } else { 0 })..std.num.min<u64>(ky + 2, z.lins) {
+            for k in (if kx > 0 { kx - 1 } else { 0 })..std.num.min<u64>(kx + 2, z.cols) {
+                let cell_id = j * z.cols + k
+                for at in s[cell_id].to_u64()..s[cell_id + 1].to_u64() {
+                    let o = s[cells + 1 + at].to_u64()
+                    if o <= i { continue }
+                    let ob = o * PER_DROP
+                    let dx = p[ob] - x
+                    let dy = p[ob + 1] - y
+                    let d2 = dx * dx + dy * dy
+                    if d2 >= r * r || d2 < 0.0001 { continue }
+                    let d = std.f32.sqrt(d2)
+                    let (ex, ey) = (dx / d, dy / d)
+                    let vel = (p[b + 2] - p[ob + 2]) * ex + (p[b + 3] - p[ob + 3]) * ey
+                    let imp = (1.0 - d / r) * 0.09 * vel * 0.5
+                    p[b + 2] -= imp * ex
+                    p[b + 3] -= imp * ey
+                    p[ob + 2] += imp * ex
+                    p[ob + 3] += imp * ey
+                }
+            }
+        }
+    }
+}
+
+/// The tools, now acting on the drops. Holding "ink" or "magnet" pulls the liquid; dragging
+/// fast tears off and throws whatever is in the way.
+@export("fluid_drops_play")
+pub fn fluid_drops_play(mut p: [f32], tool: u32, x: f32, y: f32, mx: f32, my: f32, radius: f32) {
+    let reach = radius * 5.0
+    let (ux, uy) = (finite(mx, 1000.0), finite(my, 1000.0))
+    let quickness = std.f32.sqrt(ux * ux + uy * uy)
+    let fly = limit((quickness - 1.2) / 4.0, 0.0, 1.0)
+    for i in 0..p.len() / PER_DROP {
+        let b = i * PER_DROP
+        let (dx, dy) = (p[b] - x, p[b + 1] - y)
+        let d = std.f32.sqrt(dx * dx + dy * dy) + 0.001
+        if d >= reach { continue }
+        let q = 1.0 - d / reach
+        let (ex, ey) = (dx / d, dy / d)
+        if tool == INK || tool == IMA || tool == ICE || tool == WATER_F || tool == OIL {
+            let near = std.f32.min(d / radius, 1.0)
+            let pull = 0.75 * (1.0 - fly)
+            p[b + 2] += -ex * q * pull * near + (limit(ux, -VMAX, VMAX) - p[b + 2]) * q * 0.1
+            p[b + 3] += -ey * q * pull * near + (limit(uy, -VMAX, VMAX) - p[b + 3]) * q * 0.1
+            if fly > 0.0 && d < radius * 2.2 {
+                // Each drop leaves with a bit of its own luck: the gush breaks up into droplets.
+                let luck = 0.2 + 1.5 * chance(i * 13 + 5)
+                let k = fly * (1.0 - d / (radius * 2.2))
+                p[b + 2] += (limit(ux, -14.0, 14.0) * luck - p[b + 2]) * k
+                p[b + 3] += (limit(uy, -14.0, 14.0) * luck - p[b + 3]) * k
+                // Some escape to the sides of the stroke and become loose drops.
+                if i % 11 == 3 {
+                    let side = (chance(i * 29 + 11) - 0.5) * 12.0 * k
+                    p[b + 2] += -uy / quickness * side
+                    p[b + 3] += ux / quickness * side
+                }
+            }
+        } else if tool == REPULSOR || tool == ERASE {
+            p[b + 2] += ex * q * 0.9
+            p[b + 3] += ey * q * 0.9
+        } else if tool == WIND {
+            p[b + 2] += limit(ux, -VMAX, VMAX) * q * 0.45
+            p[b + 3] += limit(uy, -VMAX, VMAX) * q * 0.45
+        } else if tool == CLOCKWISE || tool == COUNTERCLOCKWISE {
+            let s: f32 = if tool == CLOCKWISE { 1.0 } else { -1.0 }
+            p[b + 2] += -ey * s * q * 0.85 - ex * q * 0.35
+            p[b + 3] += ex * s * q * 0.85 - ey * q * 0.35
+        } else if tool == FIRE {
+            p[b + 3] -= q * 0.8
+            p[b + 2] += std.f32.sin(i.to_f32()) * q * 0.3
+        }
+    }
+}
+
+/// A splash: throws the nearby drops away.
+@export("fluid_drops_splash")
+pub fn fluid_drops_splash(mut p: [f32], x: f32, y: f32, radius: f32, force: f32) {
+    for i in 0..p.len() / PER_DROP {
+        let b = i * PER_DROP
+        let (dx, dy) = (p[b] - x, p[b + 1] - y)
+        let d = std.f32.sqrt(dx * dx + dy * dy) + 0.001
+        if d >= radius { continue }
+        let q = 1.0 - d / radius
+        // One in fifteen flies much farther: those are the loose droplets.
+        let loose: f32 = if i % 15 == 7 { 2.3 } else { 1.0 }
+        let k = force * (0.45 + q) * (0.6 + 0.8 * chance(i)) * loose
+        p[b + 2] += dx / d * k
+        p[b + 3] += dy / d * k
+    }
+}
+
+/// What the 3D view of the mass needs from each part: up to 48 key bubbles that follow the
+/// drops, plus 32 loose droplets. Each one: ax, ay, bx, by, radius, center x, center y, z.
+pub const BUBBLES: u64 = 48
+pub const DROPLETS: u64 = 32
+pub const PER_BUBBLE: u64 = 8
+
+/// The grid that measures depth: how far each point of the mass is from the edge.
+@derive(Copy)
+struct Depth { cols: u64, lins: u64, side: f32 }
+
+fn depth(c: [f32], r: f32) -> Depth {
+    let side = r * 0.6
+    Depth { cols: (c[H_W] / side).to_u64() + 2, lins: (c[H_H] / side).to_u64() + 2, side: side }
+}
+
+@inline
+fn cell_of(f: Depth, x: f32, y: f32) -> u64 {
+    let k = std.num.min<u64>((std.f32.max(x, 0.0) / f.side).to_u64(), f.cols - 2)
+    let j = std.num.min<u64>((std.f32.max(y, 0.0) / f.side).to_u64(), f.lins - 2)
+    (j + 1) * f.cols + k
+}
+
+/// Distance to the void, in tenths of a coarse grid cell (two chamfer sweeps).
+fn measure_depth(p: [f32], mut s: [u32], f: Depth, n: u64) {
+    let cells = f.cols * f.lins
+    for i in 0..cells { s[i] = 0 }
+    for i in 0..n { s[cell_of(f, p[i * PER_DROP], p[i * PER_DROP + 1])] = 1 }
+    // Small holes between drops do not count as an edge.
+    for j in 1..f.lins - 1 {
+        for k in 1..f.cols - 1 {
+            let i = j * f.cols + k
+            if s[i] != 0 { continue }
+            let full: u32 = 0
+            for v in [i - f.cols - 1, i - f.cols, i - f.cols + 1, i - 1, i + 1, i + f.cols - 1, i + f.cols, i + f.cols + 1] {
+                if s[v] == 1 { full += 1 }
+            }
+            if full >= 5 { s[i] = 2 }
+        }
+    }
+    for i in 0..cells { if s[i] != 0 { s[i] = 60000 } }
+    for j in 1..f.lins - 1 {
+        for k in 1..f.cols - 1 {
+            let i = j * f.cols + k
+            let straight = std.num.min<u32>(s[i - 1], s[i - f.cols]) + 10
+            let crooked = std.num.min<u32>(s[i - f.cols - 1], s[i - f.cols + 1]) + 14
+            s[i] = std.num.min<u32>(s[i], std.num.min<u32>(straight, crooked))
+        }
+    }
+    for q in 1..f.lins - 1 {
+        for t in 1..f.cols - 1 {
+            let i = (f.lins - 1 - q) * f.cols + (f.cols - 1 - t)
+            let straight = std.num.min<u32>(s[i + 1], s[i + f.cols]) + 10
+            let crooked = std.num.min<u32>(s[i + f.cols - 1], s[i + f.cols + 1]) + 14
+            s[i] = std.num.min<u32>(s[i], std.num.min<u32>(straight, crooked))
+        }
+    }
+}
+
+/// The live bubble closest to (x, y): index and squared distance.
+fn more_near(e: [f32], x: f32, y: f32) -> (u64, f32) {
+    let which: u64 = BUBBLES
+    let smallest: f32 = 1000000000.0
+    for k in 0..BUBBLES {
+        let b = k * PER_BUBBLE
+        if e[b + 4] == 0.0 { continue }
+        let (dx, dy) = (x - e[b + 5], y - e[b + 6])
+        let d2 = dx * dx + dy * dy
+        if d2 < smallest {
+            smallest = d2
+            which = k
+        }
+    }
+    (which, smallest)
+}
+
+/// Each drop picks the closest bubble (if one is within reach) and the center moves to the average.
+fn gather(p: [f32], mut s: [u32], mut e: [f32], from: u64, n: u64, r: f32) {
+    let sum: [f32; 144] = [0.0; 144]
+    let reach = r * 2.2
+    for i in 0..n {
+        let (x, y) = (p[i * PER_DROP], p[i * PER_DROP + 1])
+        let (k, d2) = more_near(e, x, y)
+        if k < BUBBLES && d2 < reach * reach {
+            s[from + i] = k.to_u32() + 1
+            sum[k * 3] += x
+            sum[k * 3 + 1] += y
+            sum[k * 3 + 2] += 1.0
+        } else {
+            s[from + i] = 0
+        }
+    }
+    for k in 0..BUBBLES {
+        let b = k * PER_BUBBLE
+        let how_many = sum[k * 3 + 2]
+        if how_many < 2.0 {
+            e[b + 4] = 0.0
+            continue
+        }
+        e[b + 5] = sum[k * 3] / how_many
+        e[b + 6] = sum[k * 3 + 1] / how_many
+    }
+}
+
+/// Summarizes the drops into the bubbles the GPU draws. `e` keeps the state from frame to frame
+/// (warm-started k-means), so each bubble follows its part of the liquid without jumping.
+/// `s` needs `fluid_drops_memory` + one depth-grid cell per drop.
+@export("fluid_drops_spheres")
+pub fn fluid_drops_spheres(c: [f32], p: [f32], mut s: [u32], mut e: [f32], r: f32) -> u32 {
+    if c.len < HEADER || r < 2.0 || e.len() < (BUBBLES + DROPLETS) * PER_BUBBLE { return 0 }
+    let n = p.len() / PER_DROP
+    let f = depth(c, r)
+    let from = f.cols * f.lins
+    if s.len() < from + n { return 0 }
+    measure_depth(p, mut s, f, n)
+    let before: [f32; 384] = [0.0; 384]
+    for i in 0..384u64 { before[i] = e[i] }
+    gather(p, mut s, mut e, from, n, r)
+    // Two bubbles in almost the same place: one is freed to serve the splashes.
+    for i in 0..BUBBLES {
+        let a = i * PER_BUBBLE
+        if e[a + 4] == 0.0 { continue }
+        for j in i + 1..BUBBLES {
+            let b = j * PER_BUBBLE
+            let (dx, dy) = (e[b + 5] - e[a + 5], e[b + 6] - e[a + 6])
+            if e[b + 4] != 0.0 && dx * dx + dy * dy < r * r * 0.5 { e[b + 4] = 0.0 }
+        }
+    }
+    // Free slots are born where there are drops without a bubble nearby.
+    let slot: u64 = 0
+    for i in 0..n {
+        let (x, y) = (p[i * PER_DROP], p[i * PER_DROP + 1])
+        let (_, d2) = more_near(e, x, y)
+        if d2 < r * r * 1.7 { continue }
+        while slot < BUBBLES && e[slot * PER_BUBBLE + 4] != 0.0 { slot += 1 }
+        if slot == BUBBLES { break }
+        let b = slot * PER_BUBBLE
+        e[b + 4] = 0.01
+        e[b + 5] = x
+        e[b + 6] = y
+        before[b + 4] = 0.0
+    }
+    gather(p, mut s, mut e, from, n, r)
+    // The shape of each group: the direction it stretches in becomes the axis of a capsule.
+    let mom: [f32; 192] = [0.0; 192]
+    for i in 0..n {
+        let k = s[from + i].to_u64()
+        if k == 0 { continue }
+        let b = (k - 1) * PER_BUBBLE
+        let (dx, dy) = (p[i * PER_DROP] - e[b + 5], p[i * PER_DROP + 1] - e[b + 6])
+        let m = (k - 1) * 4
+        mom[m] += dx * dx
+        mom[m + 1] += dx * dy
+        mom[m + 2] += dy * dy
+        mom[m + 3] += 1.0
+    }
+    measure_depth(p, mut s, f, n)
+    let alive: u32 = 0
+    for k in 0..BUBBLES {
+        let b = k * PER_BUBBLE
+        if e[b + 4] == 0.0 { continue }
+        let m = k * 4
+        let how_many = std.f32.max(mom[m + 3], 1.0)
+        let (xx, xy, yy) = (mom[m] / how_many, mom[m + 1] / how_many, mom[m + 2] / how_many)
+        let middle = (xx + yy) * 0.5
+        let half = (xx - yy) * 0.5
+        let root = std.f32.sqrt(half * half + xy * xy)
+        let (s1, s2) = (std.f32.sqrt(middle + root), std.f32.sqrt(std.f32.max(middle - root, 0.0)))
+        let ang = 0.5 * std.f32.atan2(2.0 * xy, xx - yy)
+        let (ey, ex) = std.f32.sin_cos(ang)
+        let radius = if how_many < 4.0 { r * (0.18 + 0.06 * how_many) } else { s2 * 1.15 + r * 0.3 }
+        let comp = std.f32.max(s1 * 1.6 - s2 * 0.8, 0.0)
+        // In the middle of the mass the bubble grows up to the edge: that is what rounds the volume.
+        let (cx, cy) = (e[b + 5], e[b + 6])
+        let background = s[cell_of(f, cx, cy)].to_f32() * 0.1 * f.side * 0.95 + r * 0.15
+        if background > radius {
+            comp = std.f32.max(comp - (background - radius), 0.0)
+            radius = background
+        }
+        radius = std.f32.min(radius, c[H_H] * 0.2)
+        let (ax, ay, bx, by) = (cx - ex * comp, cy - ey * comp, cx + ex * comp, cy + ey * comp)
+        if before[b + 4] > 0.02 {
+            // A bit of memory removes the jitter; the tips do not swap sides.
+            if (bx - ax) * (before[b + 2] - before[b]) + (by - ay) * (before[b + 3] - before[b + 1]) < 0.0 {
+                let (tx, ty) = (ax, ay)
+                ax = bx
+                ay = by
+                bx = tx
+                by = ty
+            }
+            ax = before[b] + (ax - before[b]) * 0.65
+            ay = before[b + 1] + (ay - before[b + 1]) * 0.65
+            bx = before[b + 2] + (bx - before[b + 2]) * 0.65
+            by = before[b + 3] + (by - before[b + 3]) * 0.65
+            radius = before[b + 4] + (radius - before[b + 4]) * 0.35
+        }
+        e[b] = ax
+        e[b + 1] = ay
+        e[b + 2] = bx
+        e[b + 3] = by
+        e[b + 4] = radius
+        e[b + 7] = std.f32.sin(k.to_f32() * 2.4) * radius * 0.12
+        alive += 1
+    }
+    alive + droplets(c, p, mut e, n, r)
+}
+
+/// Drops left without a bubble become loose droplets, joining those that move together.
+fn droplets(c: [f32], p: [f32], mut e: [f32], n: u64, r: f32) -> u32 {
+    let base = BUBBLES * PER_BUBBLE
+    for i in 0..DROPLETS * PER_BUBBLE { e[base + i] = 0.0 }
+    let used: u64 = 0
+    for i in 0..n {
+        let (x, y) = (p[i * PER_DROP], p[i * PER_DROP + 1])
+        let (k, d2) = more_near(e, x, y)
+        if k < BUBBLES && d2 < r * r * 4.84 { continue }
+        let together = for j in 0..used {
+            let b = base + j * PER_BUBBLE
+            let (dx, dy) = (x - e[b], y - e[b + 1])
+            if dx * dx + dy * dy < r * r * 0.6 {
+                e[b + 4] = std.f32.min(e[b + 4] + r * 0.07, r * 0.55)
+                break true
+            }
+        } else {
+            false
+        }
+        if together || used == DROPLETS { continue }
+        let b = base + used * PER_BUBBLE
+        e[b] = x
+        e[b + 1] = y
+        e[b + 2] = x
+        e[b + 3] = y
+        e[b + 4] = r * 0.24
+        e[b + 5] = x
+        e[b + 6] = y
+        used += 1
+    }
+    used.to_u32()
+}
+
+/// At rest the liquid breathes: three slow waves push the edge out and in,
+/// and the mass turns asymmetric, never a still ball.
+@export("fluid_drops_ripple")
+pub fn fluid_drops_ripple(mut p: [f32], r: f32, t: f32, force: f32) {
+    let n = p.len() / PER_DROP
+    if n == 0 || r < 2.0 { return }
+    let (mx, my): (f32, f32) = (0.0, 0.0)
+    for i in 0..n {
+        mx += p[i * PER_DROP]
+        my += p[i * PER_DROP + 1]
+    }
+    mx /= n.to_f32()
+    my /= n.to_f32()
+    for i in 0..n {
+        let b = i * PER_DROP
+        let (dx, dy) = (p[b] - mx, p[b + 1] - my)
+        let d = std.f32.sqrt(dx * dx + dy * dy) + 0.001
+        let a = std.f32.atan2(dy, dx)
+        let wave = std.f32.sin(3.0 * a + t * 1.3) + 0.9 * std.f32.sin(2.0 * a - t * 0.8 + 1.7) + 0.7 * std.f32.cos(a - t * 0.45)
+        let k = wave * force * std.f32.min(d / (r * 4.0), 1.0)
+        p[b + 2] += dx / d * k
+        p[b + 3] += dy / d * k
+    }
+}

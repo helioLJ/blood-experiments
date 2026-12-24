@@ -1,0 +1,640 @@
+namespace crash
+
+const H: f32 = 0.0005
+
+struct World { m: Vec<f32>, k: Vec<u32> }
+
+fn world() -> World {
+    let w = World { m: Vec.filled(M_END, 0.0), k: Vec.filled(K_END, 0) }
+    zero(mut w.m, mut w.k)
+    w
+}
+
+fn put(mut w: World, kind: u32, x: f32, z: f32, ang: f32, vel: f32) -> u32 {
+    create(mut w.m, mut w.k, kind, x, z, ang, vel)
+}
+
+/// Advances in frames of 1/60 s, like the page does.
+fn wheel(mut w: World, seconds: f32) {
+    let missing = (seconds / H).to_u32()
+    while missing > 0 {
+        let n: u32 = if missing > 33 { 33 } else { missing }
+        step(mut w.m, mut w.k, H, n)
+        missing -= n
+        w.k[N_EVENTS] = 0
+    }
+}
+
+fn all_finite(w: World) -> bool {
+    for i in 0..w.k[N_NODES].to_u64() * NODE_F {
+        if !std.f32.is_finite(w.m[M_NODES + i]) { return false }
+    }
+    true
+}
+
+/// Sum of how much each bodywork strut changed length: the size of the dent.
+fn dented(w: World) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..w.k[N_STRUTS].to_u64() {
+        if w.k[K_STRUTS + i * STRUT_K + 2] & PLASTIC == 0 { continue }
+        sum += std.f32.abs(w.m[M_STRUTS + i * STRUT_F] - w.m[M_STRUTS + i * STRUT_F + 1])
+    }
+    sum
+}
+
+/// Total linear momentum (x, z) and mass.
+fn moment(w: World) -> (f32, f32, f32) {
+    let (px, pz, mass): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in 0..w.k[N_NODES].to_u64() {
+        let p = M_NODES + i * NODE_F
+        px += w.m[p + 12] * w.m[p + 3]
+        pz += w.m[p + 12] * w.m[p + 5]
+        mass += w.m[p + 12]
+    }
+    (px, pz, mass)
+}
+
+/// A thick wall across x = 8.
+fn wall(mut w: World) {
+    block(mut w.m, mut w.k, 8.6, 1.5, 0.0, 0.6, 1.5, 6.0, 0.0, 0.0, 1.0)
+}
+
+test "a stopped car settles, does not sink and does not dent" {
+    for kind in 0..4u32 {
+        let w = world()
+        let _ = put(mut w, kind, 0.0, 0.0, 0.0, 0.0)
+        wheel(mut w, 3.0)
+        assert all_finite(w)
+        let f = M_CARS
+        let floor_top = mold(kind).floor_top[3]
+        assert w.m[f + 1] > floor_top - 0.17
+        assert w.m[f + 1] < floor_top + 0.05
+        assert dented(w) < 0.05
+        assert w.k[K_CARS + 9] == 0
+        assert std.f32.abs(w.m[f + 11]) < 0.05
+        for i in 0..w.k[N_NODES].to_u64() {
+            let v = w.m[M_NODES + i * NODE_F + 4]
+            assert std.f32.abs(v) < 0.25
+        }
+    }
+}
+
+test "energy does not grow by itself" {
+    let w = world()
+    wall(mut w)
+    let _ = put(mut w, SILK, 0.0, 0.0, 0.0, 18.0)
+    let _ = put(mut w, SUV, 1.0, -9.0, PI * 0.5, 14.0)
+    w.m[G_EXPLOSIONS] = 0.0
+    // The engine would push and add energy: off in this test.
+    w.k[K_CARS + 13] = 0
+    w.k[K_CARS + CAR_K + 13] = 0
+    let before = energy(w.m, w.k)
+    for _ in 0..60 {
+        wheel(mut w, 0.05)
+        assert energy(w.m, w.k) < before * 1.02
+    }
+    assert energy(w.m, w.k) < before * 0.6
+}
+
+test "hitting harder dents more" {
+    let previous: f32 = 0.0
+    for vel in [6.0f32, 12.0, 18.0, 26.0] {
+        let w = world()
+        wall(mut w)
+        w.m[G_EXPLOSIONS] = 0.0
+        let _ = put(mut w, SILK, 3.0, 0.0, 0.0, vel)
+        wheel(mut w, 1.0)
+        let a = dented(w)
+        assert all_finite(w)
+        assert a > previous * 1.15
+        previous = a
+    }
+}
+
+test "a strong hit detaches the bumper and shatters glass" {
+    let w = world()
+    wall(mut w)
+    w.m[G_EXPLOSIONS] = 0.0
+    let _ = put(mut w, SILK, 2.0, 0.0, 0.0, 22.0)
+    wheel(mut w, 1.0)
+    assert w.k[K_CARS + 9] & 16 != 0
+    assert w.k[K_CARS + 8] != 0
+}
+
+test "without ground and gravity, momentum is conserved" {
+    let w = world()
+    w.m[G_GRAVITY] = 0.0
+    w.m[G_GROUND] = 0.0
+    w.m[G_EXPLOSIONS] = 0.0
+    let _ = put(mut w, SILK, -4.0, 0.3, 0.0, 16.0)
+    let _ = put(mut w, SUV, 4.0, -0.3, PI, 9.0)
+    let (px0, pz0, mass) = moment(w)
+    wheel(mut w, 0.8)
+    let (px, pz, _) = moment(w)
+    assert dented(w) > 1.0
+    assert std.f32.abs(px - px0) < mass * 0.05
+    assert std.f32.abs(pz - pz0) < mass * 0.05
+}
+
+test "exploding throws the car upward and tears off the pieces" {
+    let w = world()
+    let _ = put(mut w, SILK, 0.0, 0.0, 0.0, 0.0)
+    let _ = put(mut w, SILK, 0.0, 4.0, 0.0, 0.0)
+    wheel(mut w, 0.3)
+    detonate_car(mut w.m, mut w.k, 0)
+    let high: f32 = 0.0
+    for _ in 0..20 {
+        wheel(mut w, 0.05)
+        high = std.f32.max(high, w.m[M_CARS + 1])
+    }
+    assert high > 1.0
+    assert w.k[K_CARS + 9] & 63 == 63
+    assert w.m[M_CARS + CAR_F + 2] > 4.0 - 1.0
+    wheel(mut w, 3.0)
+    assert all_finite(w)
+}
+
+/// Hundreds of random scenarios: high speeds, angles, overlaps, explosions.
+test "no NaN in random scenarios" {
+    let w = world()
+    for n in 0..220u32 {
+        zero(mut w.m, mut w.k)
+        if n % 3 == 0 { wall(mut w) }
+        let cars = 2 + n % 3
+        for c in 0..cars {
+            let s = n * 17 + c * 101
+            let kind = (n + c) % 4
+            let x = luck(s) * 7.0
+            let z = luck(s + 1) * 7.0
+            let _ = put(mut w, kind, x, z, luck(s + 2) * PI, 8.0 + luck(s + 3) * 32.0)
+        }
+        if n % 5 == 0 { detonate_car(mut w.m, mut w.k, 0) }
+        wheel(mut w, 0.25)
+        assert all_finite(w)
+        for i in 0..w.k[N_NODES].to_u64() {
+            let p = M_NODES + i * NODE_F
+            assert std.f32.abs(w.m[p]) < 200.0
+            assert w.m[p + 1] > -0.6 && w.m[p + 1] < 60.0
+        }
+    }
+}
+
+test "the dent remains after the car stops" {
+    let w = world()
+    wall(mut w)
+    w.m[G_EXPLOSIONS] = 0.0
+    let _ = put(mut w, SILK, 2.0, 0.0, 0.0, 18.0)
+    wheel(mut w, 0.6)
+    let logo = dented(w)
+    wheel(mut w, 3.0)
+    assert dented(w) >= logo * 0.99
+    let front = w.m[M_CARS + 3] - w.m[M_CARS]
+    assert front < 4.45
+}
+
+// --- penetration: how far one car gets inside another ---
+
+struct P3 { x: f32, y: f32, z: f32 }
+
+fn p3(w: World, node: u64) -> P3 {
+    let p = M_NODES + node * NODE_F
+    P3 { x: w.m[p], y: w.m[p + 1], z: w.m[p + 2] }
+}
+
+fn less(a: P3, b: P3) -> P3 { P3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn point(a: P3, b: P3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn vectorial(a: P3, b: P3) -> P3 { P3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+
+/// Distance from `p` to segment ab.
+fn to_segment(p: P3, a: P3, b: P3) -> f32 {
+    let ab = less(b, a)
+    let t = std.f32.clamp(point(less(p, a), ab) / std.f32.max(point(ab, ab), 0.000001), 0.0, 1.0)
+    let d = less(p, P3 { x: a.x + ab.x * t, y: a.y + ab.y * t, z: a.z + ab.z * t })
+    std.f32.sqrt(point(d, d))
+}
+
+/// (crossed the ray upward?, distance from the point to the triangle)
+fn against_triangle(p: P3, a: P3, b: P3, c: P3) -> (bool, f32) {
+    let e1 = less(b, a)
+    let e2 = less(c, a)
+    let radius = P3 { x: 0.0137, y: 1.0, z: 0.0071 }
+    let h = vectorial(radius, e2)
+    let det = point(e1, h)
+    let s = less(p, a)
+    let crossed = false
+    if std.f32.abs(det) > 0.000001 {
+        let u = point(s, h) / det
+        let q = vectorial(s, e1)
+        let v = point(radius, q) / det
+        let t = point(e2, q) / det
+        crossed = u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0
+    }
+    let n = vectorial(e1, e2)
+    let area = point(n, n)
+    let d = std.f32.min(to_segment(p, a, b), std.f32.min(to_segment(p, b, c), to_segment(p, c, a)))
+    if area > 0.000001 {
+        let w = point(vectorial(e1, s), n) / area
+        let v = point(vectorial(s, e2), n) / area
+        if v >= 0.0 && w >= 0.0 && v + w <= 1.0 { d = std.f32.min(d, std.f32.abs(point(s, n)) / std.f32.sqrt(area)) }
+    }
+    (crossed, d)
+}
+
+/// The bodywork node of one car that is deepest inside another's shell (meters).
+fn penetration(w: World) -> f32 {
+    let worst: f32 = 0.0
+    let cars = w.k[N_CARS].to_u64()
+    for a in 0..cars {
+        let base = w.k[K_CARS + a * CAR_K + 1].to_u64()
+        let hull = w.k[K_CARS + a * CAR_K + 10].to_u64()
+        for b in 0..cars {
+            if a == b { continue }
+            let t0 = w.k[K_CARS + b * CAR_K + 5].to_u64()
+            let nt = w.k[K_CARS + b * CAR_K + 6].to_u64()
+            for i in 0..hull {
+                let p = p3(w, base + i)
+                let inside = false
+                let nearby: f32 = 1000.0
+                for t in t0..t0 + nt {
+                    let r = K_TRIS + t * TRI_K
+                    let (crossed, d) = against_triangle(p, p3(w, w.k[r].to_u64()), p3(w, w.k[r + 1].to_u64()), p3(w, w.k[r + 2].to_u64()))
+                    if crossed { inside = !inside }
+                    nearby = std.f32.min(nearby, d)
+                }
+                if inside { worst = std.f32.max(worst, nearby) }
+            }
+        }
+    }
+    worst
+}
+
+test "one car does not go through another" {
+    let worst: f32 = 0.0
+    let stopped: f32 = 0.0
+    for case in 0..3u32 {
+        let w = world()
+        w.m[G_EXPLOSIONS] = 0.0
+        if case == 0 {
+            let _ = put(mut w, SILK, -5.0, 0.1, 0.0, 22.0)
+            let _ = put(mut w, SILK, 5.0, -0.1, PI, 22.0)
+        } else if case == 1 {
+            let _ = put(mut w, SILK, -7.0, 0.0, 0.0, 25.0)
+            let _ = put(mut w, SUV, 0.0, 0.0, PI * 0.5, 0.0)
+        } else {
+            let _ = put(mut w, TRUCK, -8.0, 0.0, 0.0, 22.0)
+            let _ = put(mut w, SPORTS, 0.0, 0.3, PI, 20.0)
+        }
+        for _ in 0..50 {
+            wheel(mut w, 0.02)
+            worst = std.f32.max(worst, penetration(w))
+        }
+        wheel(mut w, 2.0)
+        stopped = std.f32.max(stopped, penetration(w))
+    }
+    dbg(worst)
+    dbg(stopped)
+    assert worst < 0.45
+    assert stopped < 0.22
+}
+
+test "in a crash with ground, momentum is approximately conserved" {
+    let w = world()
+    w.m[G_EXPLOSIONS] = 0.0
+    let _ = put(mut w, SILK, -3.2, 0.2, 0.0, 20.0)
+    let _ = put(mut w, SILK, 3.2, -0.2, PI, 8.0)
+    // Engines off: only the crash and friction act.
+    w.k[K_CARS + 13] = 0
+    w.k[K_CARS + CAR_K + 13] = 0
+    let (px0, _, mass) = moment(w)
+    wheel(mut w, 0.2)
+    let (px, _, _) = moment(w)
+    assert dented(w) > 1.0
+    assert std.f32.abs(px - px0) < mass * 1.2
+}
+
+/// Height of the front minus the rear's, at the floor.
+fn tilt(w: World) -> f32 {
+    let base = w.k[K_CARS + 1].to_u64()
+    p3(w, base + hull_node(6, 1, 0)).y - p3(w, base + hull_node(1, 1, 0)).y
+}
+
+test "braking makes the front dive" {
+    let w = world()
+    let _ = put(mut w, SILK, -30.0, 0.0, 0.0, 18.0)
+    wheel(mut w, 1.0)
+    let loose = tilt(w)
+    w.k[K_CARS + 13] = 2
+    let depth: f32 = loose
+    for _ in 0..30 {
+        wheel(mut w, 0.03)
+        depth = std.f32.min(depth, tilt(w))
+    }
+    dbg(loose - depth)
+    assert loose - depth > 0.06
+    assert dented(w) < 0.1
+}
+
+fn state(w: World, c: u64) -> u32 { w.k[K_CARS + c * CAR_K + 7] }
+
+test "a head-on crash does not explode at once and respects the setting" {
+    for mode in [0.0f32, 1.0, 2.0] {
+        let w = world()
+        w.m[G_EXPLOSIONS] = mode
+        wall(mut w)
+        let _ = put(mut w, SILK, 0.0, 0.0, 0.0, 25.0)
+        wheel(mut w, 1.0)
+        assert state(w, 0) != EXPLODED
+        if mode < 1.5 { assert state(w, 0) == WHOLE }
+        // In "normal" the hit lights the fuse: leaks, catches fire and explodes.
+        wheel(mut w, 4.0)
+        assert (state(w, 0) == EXPLODED) == (mode > 1.5)
+    }
+}
+
+test "a strong hit on the tank leaks, catches fire and only then explodes" {
+    let w = world()
+    let _ = put(mut w, SILK, -12.0, 0.0, 0.0, 17.0)
+    let _ = put(mut w, SILK, 0.0, 0.0, 0.0, 0.0)
+    // The scene's guaranteed explosion already happened, far from here: natural rules apply.
+    let _ = put(mut w, SILK, -200.0, 0.0, 0.0, 0.0)
+    crash_detonate(mut w.m, mut w.k, 2)
+    w.m[G_WICK] = 3.0
+    let leaked = false
+    let burned = false
+    let when: f32 = 0.0
+    for i in 0..160u32 {
+        wheel(mut w, 0.1)
+        if state(w, 1) == LEAKING { leaked = true }
+        if state(w, 1) == IN_FLAMES { burned = true }
+        if state(w, 1) == EXPLODED && when == 0.0 { when = i.to_f32() * 0.1 }
+    }
+    dbg(when)
+    assert leaked
+    assert burned
+    assert when > 5.0
+}
+
+test "recycling returns a new car in the same place of the tables" {
+    let w = world()
+    wall(mut w)
+    w.m[G_EXPLOSIONS] = 0.0
+    let _ = put(mut w, SUV, 1.0, 0.0, 0.0, 22.0)
+    let _ = put(mut w, SILK, -20.0, 8.0, 0.0, 0.0)
+    wheel(mut w, 1.0)
+    assert dented(w) > 1.0
+    let nodes = w.k[N_NODES]
+    let struts_before = w.k[N_STRUTS]
+    recycle(mut w.m, mut w.k, 0, -20.0, -8.0, 0.0, 0.0)
+    assert w.k[N_NODES] == nodes
+    assert w.k[N_STRUTS] == struts_before
+    assert w.k[N_CARS] == 2
+    assert w.k[K_CARS + 9] == 0
+    assert w.k[K_CARS + 8] == 0
+    wheel(mut w, 1.0)
+    assert dented(w) < 0.05
+}
+
+/// One frame of 1/60 s.
+fn frame(mut w: World) {
+    step(mut w.m, mut w.k, H, 33)
+    w.k[N_EVENTS] = 0
+}
+
+fn boxes_inside(w: World, c: u64) -> u32 {
+    let bits = w.m[M_CARGO + c * CARGO_F + B_INSIDE].to_u32()
+    let n: u32 = 0
+    for i in 0..8u32 { if bits & (1u32 << i) != 0 { n += 1 } }
+    n
+}
+
+fn latch(w: World, c: u64) -> bool { w.m[M_CARGO + c * CARGO_F + B_LATCH] != 0.0 }
+
+/// Every crate still inside is between the floor, the ceiling, the walls and, if the door
+/// on its side is closed, before the door.
+fn contained(w: World, c: u64) -> bool {
+    let b = M_CARGO + c * CARGO_F
+    let bits = w.m[b + B_INSIDE].to_u32()
+    for i in 0..8u64 {
+        if bits & (1u32 << i.to_u32()) == 0 { continue }
+        let p = b + B_BOXES + i * 9
+        let (x, y, z) = (w.m[p], w.m[p + 1], w.m[p + 2])
+        let is_open = door_open(w.m, c, 0) || door_open(w.m, c, 1)
+        let depth: f32 = if is_open { CARGO_X0 - HALF_BOX - 0.01 } else { CARGO_X0 + HALF_BOX - 0.01 }
+        if x < depth || x > CARGO_X1 - HALF_BOX + 0.01 { return false }
+        if y < CARGO_Y0 + HALF_BOX - 0.01 || y > CARGO_Y1 - HALF_BOX + 0.01 { return false }
+        if std.f32.abs(z) > CARGO_Z - HALF_BOX + 0.01 { return false }
+    }
+    true
+}
+
+/// Runs `seconds` checking, on each frame, that nothing leaves without an opening and that what
+/// leaves goes through the rear mouth. Returns how many crates truck `c` lost.
+fn check_load(mut w: World, c: u64, seconds: f32) -> u32 {
+    let frames = (seconds * 60.0).to_u32()
+    let outside = 8u32 - boxes_inside(w, c)
+    let cars = w.k[N_CARS]
+    for _ in 0..frames {
+        frame(mut w)
+        assert contained(w, c)
+        let fresh = w.k[N_CARS] - cars
+        if fresh == 0 {
+            assert 8u32 - boxes_inside(w, c) == outside
+            continue
+        }
+        // One came out: there is an open door, the latch gave way and it is born behind the mouth.
+        assert latch(w, c)
+        assert door_open(w.m, c, 0) || door_open(w.m, c, 1)
+        let b = M_CARGO + c * CARGO_F
+        for n in cars.to_u64()..w.k[N_CARS].to_u64() {
+            if w.k[K_CARS + n * CAR_K] != BOX { continue }
+            let base = w.k[K_CARS + n * CAR_K + 1].to_u64()
+            let behind: f32 = 0.0
+            for a in 0..8u64 {
+                let p = M_NODES + (base + a) * NODE_F
+                behind += ((w.m[p] - w.m[b + B_ORIGIN]) * w.m[b + B_FRONT] + (w.m[p + 1] - w.m[b + B_ORIGIN + 1]) * w.m[b + B_FRONT + 1] + (w.m[p + 2] - w.m[b + B_ORIGIN + 2]) * w.m[b + B_FRONT + 2]) / 8.0
+            }
+            assert behind < 0.0
+        }
+        outside = 8u32 - boxes_inside(w, c)
+        cars = w.k[N_CARS]
+    }
+    outside
+}
+
+test "weak hit: doors closed and no crate outside" {
+    let w = world()
+    w.m[G_EXPLOSIONS] = 0.0
+    wall(mut w)
+    let _ = put(mut w, TRUCK, -2.0, 0.0, 0.0, 5.0)
+    assert check_load(mut w, 0, 4.0) == 0
+    assert w.k[N_CARS] == 1
+    assert !latch(w, 0)
+    assert w.m[M_CARGO + B_ANGLE] == 0.0 && w.m[M_CARGO + B_ANGLE + 1] == 0.0
+}
+
+test "against the wall and head-on the cargo does not go through the box" {
+    for vel in [10.0f32, 18.0, 26.0, 36.0] {
+        let w = world()
+        w.m[G_EXPLOSIONS] = 0.0
+        wall(mut w)
+        let _ = put(mut w, TRUCK, -4.0, 0.0, 0.0, vel)
+        let _ = check_load(mut w, 0, 4.0)
+        assert all_finite(w)
+        let f = w
+        // Against the wall, the cargo runs to the front of the box.
+        if !latch(f, 0) { assert boxes_inside(f, 0) == 8 }
+    }
+    let w = world()
+    w.m[G_EXPLOSIONS] = 0.0
+    let _ = put(mut w, TRUCK, -10.0, 0.0, 0.0, 20.0)
+    let _ = put(mut w, TRUCK, 10.0, 0.0, PI, 20.0)
+    let _ = check_load(mut w, 0, 3.0)
+}
+
+test "a strong hit from behind opens the doors and the cargo leaves through them" {
+    for vel in [18.0f32, 28.0] {
+        let w = world()
+        w.m[G_EXPLOSIONS] = 0.0
+        let _ = put(mut w, TRUCK, 0.0, 0.0, 0.0, 0.0)
+        let _ = put(mut w, TRUCK, -14.0, 0.0, 0.0, vel)
+        let opened: f32 = 0.0
+        let outside = 8u32 - boxes_inside(w, 0)
+        for _ in 0..30u32 {
+            outside = check_load(mut w, 0, 0.1)
+            opened = std.f32.max(opened, std.f32.max(w.m[M_CARGO + B_ANGLE], w.m[M_CARGO + B_ANGLE + 1]))
+        }
+        assert latch(w, 0)
+        assert opened > DOOR_PASS_BY || w.m[M_CARGO + B_TORN_OFF] != 0.0
+        assert outside > 0
+    }
+}
+
+test "in the explosion the box opens at the same instant the cargo flies" {
+    let w = world()
+    let _ = put(mut w, TRUCK, 0.0, 0.0, 0.0, 0.0)
+    wheel(mut w, 0.5)
+    detonate_car(mut w.m, mut w.k, 0)
+    // The doors were gone before any crate.
+    assert w.m[M_CARGO + B_TORN_OFF] == 3.0
+    assert w.k[N_CARS] == 1
+    let outside = check_load(mut w, 0, 1.0)
+    assert outside >= 6
+    assert all_finite(w)
+}
+
+test "rebuilding the truck closes the doors and puts the cargo back" {
+    let w = world()
+    let _ = put(mut w, TRUCK, 0.0, 0.0, 0.0, 0.0)
+    detonate_car(mut w.m, mut w.k, 0)
+    wheel(mut w, 1.0)
+    assert boxes_inside(w, 0) < 8
+    recycle(mut w.m, mut w.k, 0, -20.0, 0.0, 0.0, 0.0)
+    assert boxes_inside(w, 0) == 8 && !latch(w, 0)
+    assert w.m[M_CARGO + B_TORN_OFF] == 0.0 && w.m[M_CARGO + B_ANGLE] == 0.0
+    zero(mut w.m, mut w.k)
+    let _ = put(mut w, TRUCK, 0.0, 0.0, 0.0, 0.0)
+    assert boxes_inside(w, 0) == 8 && !latch(w, 0) && w.k[N_CARS] == 1
+    wheel(mut w, 2.0)
+    assert boxes_inside(w, 0) == 8 && !latch(w, 0)
+}
+
+fn factory_choice(scene: u32) -> [f32; 15] {
+    let e: [f32; 15] = [0.0; 15]
+    let _ = factory(scene, mut e)
+    e
+}
+
+/// Is any pair of cars born one inside the other?
+fn ha_overlap(w: World) -> bool {
+    let n = w.k[N_CARS].to_u64()
+    for a in 0..n {
+        for b in a + 1..n {
+            let p = M_CARS + a * CAR_F
+            let q = M_CARS + b * CAR_F
+            if w.m[p] < w.m[q + 3] && w.m[q] < w.m[p + 3] && w.m[p + 2] < w.m[q + 5] && w.m[q + 2] < w.m[p + 5] { return true }
+        }
+    }
+    false
+}
+
+test "each kind at the wall becomes the right vehicle, starts, hits and dents" {
+    for kind in 0..4u32 {
+        let w = world()
+        wall_of_rehearsal(mut w)
+        let e = factory_choice(WALL)
+        e[0] = kind.to_f32()
+        let output: [f32; 15] = [0.0; 15]
+        assert assemble_cast(mut w.m, mut w.k, WALL, e, 7, mut output) == 1
+        assert w.k[K_CARS] == kind
+        assert output[1] == kind.to_f32()
+        let x0 = w.m[M_CARS]
+        wheel(mut w, 0.5)
+        assert std.f32.abs(w.m[M_CARS] - x0) < 0.05   // stopped until the start
+        wide(mut w.m, mut w.k)
+        wheel(mut w, 2.5)
+        assert w.m[M_CARS + 7] > 8000.0
+    }
+}
+
+fn wall_of_rehearsal(mut w: World) {
+    block(mut w.m, mut w.k, 8.0, 1.1, 0.0, 0.8, 1.1, 3.6, 0.0, 0.0, 1.0)
+}
+
+test "head-on with different kinds approximately conserves momentum" {
+    let w = world()
+    w.m[G_EXPLOSIONS] = 0.0
+    let e = factory_choice(FRONTAL)
+    e[0] = TRUCK.to_f32()
+    e[3] = SPORTS.to_f32()
+    let output: [f32; 15] = [0.0; 15]
+    assert assemble_cast(mut w.m, mut w.k, FRONTAL, e, 1, mut output) == 2
+    wide(mut w.m, mut w.k)
+    w.m[G_GRAVITY] = 0.0
+    w.m[G_GROUND] = 0.0
+    w.k[K_CARS + 13] = 0
+    w.k[K_CARS + CAR_K + 13] = 0
+    let before = moment_x(w)
+    wheel(mut w, 1.2)
+    let after = moment_x(w)
+    dbg(before)
+    dbg(after)
+    assert w.m[M_CARS + 7] > 1000.0
+    assert std.f32.abs(after - before) < std.f32.abs(before) * 0.06 + 1500.0
+}
+
+fn moment_x(w: World) -> f32 {
+    let p: f32 = 0.0
+    for i in 0..w.k[N_NODES].to_u64() {
+        let n = M_NODES + i * NODE_F
+        p += w.m[n + 12] * w.m[n + 3]
+    }
+    p
+}
+
+test "no combination of the scenes is born overlapping or becomes NaN" {
+    for scene in 0..5u32 {
+        for a in 0..4u32 {
+            for step in 0..4u32 {
+                let w = world()
+                let e = factory_choice(scene)
+                for i in 0..how_many_slots(scene) { e[i.to_u64() * 3] = ((a + i * step) % 4).to_f32() }
+                let output: [f32; 15] = [0.0; 15]
+                assert assemble_cast(mut w.m, mut w.k, scene, e, a, mut output) == how_many_slots(scene)
+                assert !ha_overlap(w)
+                wide(mut w.m, mut w.k)
+                if a == 3 && step == 0 {
+                    wheel(mut w, 0.6)
+                    assert all_finite(w)
+                }
+            }
+        }
+    }
+}
+
+test "the random draw respects the marked kinds" {
+    for s in 0..200u32 {
+        let t = roll(10, s)
+        assert t == 1 || t == 3
+        assert roll(0, s) < 4
+    }
+}

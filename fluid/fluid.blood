@@ -1,0 +1,45 @@
+/// 6. Fluid in the browser: ink, fire, ice, walls and a red liquid, all in Blood.
+///
+/// JavaScript owns the memory and lends slices on each call. `mut c: [f32]` here
+/// becomes (pointer, length) on the other side, and every index is still checked.
+///
+///   grid.blood       where each field lives
+///   solver.blood     the fluid step (forces, MacCormack advection, multigrid pressure, SIMD)
+///   touches.blood    mouse tools, explosions and planted sources
+///   scenes.blood     the ready-made modes
+///   drops.blood      the crimson liquid of the "Blood" scene
+///   particles.blood  the points of light and the embers
+///   reactions.blood  fire, ice, water, oil and smoke
+///   objects.blood    ball, leaf and boat
+///
+/// All of this is called by a Web Worker (web/physics.js), so drawing never waits.
+namespace fluid
+
+/// Anchor: the compiler only keeps in the .wasm what the root can reach.
+@export("fluid_root")
+pub fn root(connect: u32) -> u32 {
+    if connect == 0x424c_4431 {
+        let c: [f32; 128] = [0.0; 128]
+        let f: [f32; 8] = [0.0; 8]
+        let p: [f32; 10] = [0.0; 10]
+        let q: [f32; 6] = [0.0; 6]
+        let s: [u32; 4] = [0; 4]
+        fluid_start(mut c, 10, 10)
+        fluid_play(mut c, INK, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        fluid_explode(mut c, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+        fluid_sources(mut c, f, 0.0)
+        fluid_animate(mut c, FREE, 1, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        fluid_step(mut c)
+        fluid_carry(c, mut p)
+        fluid_drops_start(c, mut q, 4.0)
+        fluid_drops_step(c, mut q, mut s, 4.0, 0.0)
+        fluid_drops_play(mut q, INK, 0.0, 0.0, 0.0, 0.0, 1.0)
+        fluid_drops_splash(mut q, 0.0, 0.0, 1.0, 1.0)
+        fluid_objects(mut c, mut q, 0.0, 0.0)
+        fluid_drops_ripple(mut q, 4.0, 0.0, 0.0)
+        let threads = fluid_drops_spheres(c, q, mut s, mut p, 4.0)
+        let n = fluid_scene(mut c, mut f, FREE)
+        return n + threads + fluid_size(10, 10) + fluid_where_ink(10, 10) + fluid_where_wall_at(10, 10) + fluid_where_matter(10, 10) + fluid_drops_memory(c, 4.0, 1)
+    }
+    0
+}

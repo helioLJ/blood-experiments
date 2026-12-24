@@ -1,0 +1,412 @@
+/// THE PLANTS. The grid stores where there is plant (so fire can burn it); this list stores the
+/// shape: nodes linked to each other (stems, growing tips, leaves, flowers and grass).
+/// The GPU draws petals and leaves on top of these nodes.
+namespace garden
+
+pub const SPECIES_LIST: u64 = 6
+pub const MAX_NODES: u64 = 2600
+/// Fields of each node.
+pub const STRIDE_LEN: u64 = 14
+pub const KIND: u64 = 0  // 0 empty, 1 stem, 2 growing tip, 3 flower, 4 leaf, 5 grass, 6 water lily
+const X: u64 = 1
+const Y: u64 = 2
+const PARENT: u64 = 3       // index + 1 (0 = I am the root)
+const ESP: u64 = 4
+const AGE: u64 = 5
+pub const SIZE: u64 = 6       // how much it has opened or grown, from 0 to 1
+const ALT: u64 = 7       // height above the root: the higher, the more it sways
+const ENERGY: u64 = 8   // how many stem segments are left
+const ROOT_X: u64 = 9
+const SERIES: u64 = 10    // identity, to know whether the parent is still the same
+const SERIES_PARENT: u64 = 11
+const DEATH: u64 = 12    // 0 alive, 1 burned, 2 dried out
+const LIFE: u64 = 13
+
+/// How each species grows. Change the numbers and see a different flower.
+@derive(Copy)
+pub struct Manner {
+    chunks: u64     // how many stem segments
+    step: u64       // size of each one, in cells
+    twig: u32        // chance of growing a branch, out of 1000
+    leaf: u32       // chance of growing a leaf, out of 1000
+    hurry: u64      // simulation steps between one segment and the next
+}
+
+pub fn manner(species: u64) -> Manner {
+    match species {
+        0 => Manner { chunks: 7, step: 6, twig: 300, leaf: 450, hurry: 34 },  // daisy
+        1 => Manner { chunks: 10, step: 8, twig: 0, leaf: 800, hurry: 30 },   // sunflower
+        2 => Manner { chunks: 5, step: 7, twig: 0, leaf: 300, hurry: 36 },    // tulip
+        3 => Manner { chunks: 7, step: 5, twig: 420, leaf: 300, hurry: 30 },  // lavender
+        4 => Manner { chunks: 8, step: 7, twig: 220, leaf: 350, hurry: 34 },  // poppy
+        _ => Manner { chunks: 8, step: 6, twig: 260, leaf: 450, hurry: 32 },  // bellflower
+    }
+}
+
+fn free_node(p: [f32]) -> u64 {
+    for k in 0..MAX_NODES {
+        if p[k * STRIDE_LEN] == 0.0 { return k }
+    }
+    MAX_NODES
+}
+
+/// Creates a node at (x, y), child of `parent` (index + 1), and paints the path to it on the grid.
+fn create(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, kind: u64, x: u64, y: u64, parent: u64, esp: u64, energy: u64) -> u64 {
+    let k = free_node(p)
+    if k == MAX_NODES { return 0 }
+    let o = k * STRIDE_LEN
+    s[SERIAL] = s[SERIAL] % 1000000 + 1
+    let (alt, root, series_parent) = if parent == 0 {
+        (0.0f32, x.to_f32(), 0.0f32)
+    } else {
+        let q = (parent - 1) * STRIDE_LEN
+        (p[q + ALT] + distance(p[q + X], p[q + Y], x.to_f32(), y.to_f32()), p[q + ROOT_X], p[q + SERIES])
+    }
+    for c in 0..STRIDE_LEN { p[o + c] = 0.0 }
+    p[o + KIND] = kind.to_f32()
+    p[o + X] = x.to_f32()
+    p[o + Y] = y.to_f32()
+    p[o + PARENT] = parent.to_f32()
+    p[o + ESP] = esp.to_f32()
+    p[o + ALT] = alt
+    p[o + ENERGY] = energy.to_f32()
+    p[o + ROOT_X] = root
+    p[o + SERIES] = s[SERIAL].to_f32()
+    p[o + SERIES_PARENT] = series_parent
+    p[o + LIFE] = (2600 + roll(mut s, 5200)).to_f32()
+    paint_line(mut g, p, w, k, .Plant)
+    k + 1
+}
+
+fn distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    std.f32.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by))
+}
+
+/// Walks from the parent to the node. For `.Plant` it paints only over air; otherwise only over plant.
+fn paint_line(mut g: [u8], p: [f32], w: u64, k: u64, fresh: Material) {
+    let o = k * STRIDE_LEN
+    let (bx, by) = (p[o + X], p[o + Y])
+    let (ax, ay) = if p[o + PARENT] == 0.0 {
+        (bx, by)
+    } else {
+        let q = (p[o + PARENT].to_u64() - 1) * STRIDE_LEN
+        // If the parent is gone and another node took its place, only the point itself.
+        if p[q + SERIES] == p[o + SERIES_PARENT] { (p[q + X], p[q + Y]) } else { (bx, by) }
+    }
+    let steps = std.num.max<u64>(distance(ax, ay, bx, by).to_u64(), 1)
+    for t in 0..=steps {
+        let f = t.to_f32() / steps.to_f32()
+        let i = (ay + (by - ay) * f + 0.5).to_u64() * w + (ax + (bx - ax) * f + 0.5).to_u64()
+        if fresh == .Plant {
+            if g[i] == byte(.Air) || g[i] == byte(.Seed) { put(mut g, i, .Plant, 0) }
+        } else if g[i] == byte(.Plant) {
+            if fresh == .Fire { put(mut g, i, .Fire, IN_FUEL + 40) } else { put(mut g, i, fresh, 0) }
+        }
+    }
+}
+
+/// A seed became a plant. Refuses if another root is already right next to it.
+pub fn sprout(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, i: u64, species: u64, fertile: bool, slack: f32) -> bool {
+    let (x, y) = (i % w, i / w)
+    if y < 30 || x < 6 || x + 6 >= w { return false }
+    let roots: u64 = 0
+    for k in 0..MAX_NODES {
+        let o = k * STRIDE_LEN
+        if p[o + KIND] == 0.0 || p[o + KIND] >= 5.0 || p[o + PARENT] != 0.0 { continue }
+        roots += 1
+        if std.f32.abs(p[o + X] - x.to_f32()) < slack && std.f32.abs(p[o + Y] - y.to_f32()) < 20.0 { return false }
+    }
+    if roots >= 60 { return false }
+    let j = manner(species)
+    let energy = j.chunks + roll(mut s, 4).to_u64() - 1 + (if fertile { 2 } else { 0 })
+    put(mut g, i, .Air, 0)
+    let born = create(mut g, mut p, mut s, w, 2, x, y, 0, species, energy) != 0
+    if born { s[SPROUTS] += 1 }
+    born
+}
+
+/// A tuft of grass, 2 to 4 cells, on top of the soil.
+pub fn plant_grass(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, x: u64, y: u64) {
+    let high = 2 + roll(mut s, 4).to_u64()
+    if y < high + 2 { return }
+    for d in 0..high {
+        if g[(y - d) * w + x] != byte(.Air) { return }
+    }
+    let k = create(mut g, mut p, mut s, w, 5, x, y, 0, 0, high)
+    if k == 0 { return }
+    for d in 1..high { put(mut g, (y - d) * w + x, .Plant, 0) }
+}
+
+/// A floating leaf. It takes no cell in the grid: it only follows the water surface.
+pub fn lily(mut p: [f32], mut s: [u32], x: u64, y: u64) {
+    let k = free_node(p)
+    if k == MAX_NODES { return }
+    let o = k * STRIDE_LEN
+    for c in 0..STRIDE_LEN { p[o + c] = 0.0 }
+    p[o + KIND] = 6.0
+    p[o + X] = x.to_f32()
+    p[o + Y] = y.to_f32()
+    p[o + ROOT_X] = x.to_f32()
+    p[o + ESP] = roll(mut s, 3).to_f32()
+    p[o + SIZE] = 1.0
+}
+
+/// Rises if drowned, sinks if in the air; with no water below, it dries out.
+fn floats(g: [u8], mut p: [f32], w: u64, h: u64, k: u64) {
+    let o = k * STRIDE_LEN
+    let (x, y) = (p[o + X].to_u64(), p[o + Y].to_u64())
+    if y < 2 || y + 2 >= h { p[o + KIND] = 0.0; return }
+    let i = y * w + x
+    if g[i] == byte(.Water) && g[i - w] == byte(.Water) {
+        p[o + Y] -= 1.0
+    } else if g[i] != byte(.Water) {
+        if g[i + w] == byte(.Water) || g[i + w] == byte(.Air) {
+            p[o + Y] += 1.0
+        } else {
+            p[o + AGE] += 1.0
+            if p[o + AGE] > 600.0 { p[o + KIND] = 0.0 }
+        }
+    }
+}
+
+/// Removes the node from the garden and undoes what it had painted on the grid.
+fn die(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, k: u64) {
+    let o = k * STRIDE_LEN
+    let burned = p[o + DEATH] == 1.0 || p[o + DEATH] == 3.0
+    paint_line(mut g, p, w, k, if burned { .Fire } else if chance(mut s, 250) { .Ash } else { .Air })
+    if p[o + KIND] == 5.0 {
+        let (x, y) = (p[o + X].to_u64(), p[o + Y].to_u64())
+        for d in 0..p[o + ENERGY].to_u64() {
+            let i = (y - d) * w + x
+            if g[i] == byte(.Plant) {
+                if burned { put(mut g, i, .Fire, IN_FUEL + 20) } else { put(mut g, i, .Air, 0) }
+            }
+        }
+    }
+    p[o + KIND] = 0.0
+}
+
+/// One step of life for every node. Returns how many plants (roots) exist.
+pub fn grow(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64) -> u32 {
+    if g.len() < w * h * 4 || p.len() < MAX_NODES * STRIDE_LEN || s.len() < STATE { return 0 }
+    let roots: u32 = 0
+    for k in 0..MAX_NODES {
+        let o = k * STRIDE_LEN
+        let kind = p[o + KIND].to_u64()
+        if kind == 0 { continue }
+        if kind == 6 { floats(g, mut p, w, h, k); continue }
+        let (x, y) = (p[o + X].to_u64(), p[o + Y].to_u64())
+        let i = y * w + x
+        let parent = p[o + PARENT].to_u64()
+        if parent == 0 && kind != 5 { roots += 1 }
+        p[o + AGE] += 1.0
+        // Whatever has a root needs ground: if the soil is gone, the plant falls.
+        if parent == 0 && g[i + w] != byte(.Soil) && g[i + w] != byte(.Compost) && g[i + w] != byte(.Stone) && g[i + w] != byte(.Fire) && g[i + w] != byte(.Ember) {
+            die(mut g, mut p, mut s, w, k)
+            continue
+        }
+        // Is my cell still plant?
+        if g[i] != byte(.Plant) {
+            // Burning or glowing, petals and leaves wilt down to almost nothing.
+            if g[i] == byte(.Fire) || g[i] == byte(.Ember) { p[o + SIZE] = std.num.max<f32>(p[o + SIZE] - 0.0022, 0.0) }
+            if g[i] == byte(.Fire) {
+                p[o + DEATH] = 1.0
+            } else if g[i] == byte(.Ember) {
+                // Charred: still standing, black, until the charcoal crumbles.
+                p[o + DEATH] = 3.0
+            } else {
+                if p[o + DEATH] == 0.0 { p[o + DEATH] = 2.0 }
+                die(mut g, mut p, mut s, w, k)
+            }
+            continue
+        }
+        // Is my parent still there? If not, I go too (a little later, so the fire "walks").
+        if parent != 0 {
+            let q = (parent - 1) * STRIDE_LEN
+            if p[q + KIND] == 0.0 || p[q + SERIES] != p[o + SERIES_PARENT] {
+                // Fire climbs slowly; a dry plant falls apart almost at once, without hanging in the air.
+                let hurry: u32 = if p[q + DEATH] == 2.0 { 700 } else { 120 }
+                if chance(mut s, hurry) {
+                    p[o + DEATH] = if p[q + DEATH] == 1.0 || p[q + DEATH] == 3.0 { 1.0 } else { 2.0 }
+                    die(mut g, mut p, mut s, w, k)
+                }
+                continue
+            }
+        }
+        match kind {
+            2 => tip(mut g, mut p, mut s, w, h, k),
+            3 => flower(mut g, mut p, mut s, w, k),
+            4 => { p[o + SIZE] = std.num.min<f32>(p[o + SIZE] + 0.012, 1.0) }
+            5 => {
+                p[o + SIZE] = std.num.min<f32>(p[o + SIZE] + 0.01, 1.0)
+                if p[o + AGE] > p[o + LIFE] * 3.0 { die(mut g, mut p, mut s, w, k) }
+            }
+            _ => {}
+        }
+    }
+    s[ROOTS] = roots
+    roots
+}
+
+/// The tip climbs toward the light, growing leaves and branches. Out of energy, it becomes a flower.
+fn tip(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, h: u64, k: u64) {
+    let o = k * STRIDE_LEN
+    let esp = p[o + ESP].to_u64()
+    let j = manner(esp)
+    p[o + SIZE] = std.num.min<f32>(p[o + SIZE] + 0.03, 1.0)
+    if p[o + AGE] < j.hurry.to_f32() { return }
+    p[o + AGE] = 0.0
+    let energy = p[o + ENERGY].to_u64()
+    let (x, y) = (p[o + X].to_u64(), p[o + Y].to_u64())
+    let pressed = y < j.step + 12
+    if energy == 0 || pressed {
+        bloom_out(mut g, mut p, w, k)
+        return
+    }
+    // Plants drink a little from the soil under the root. Without water, they wait.
+    let root = k
+    for _ in 0..40 {
+        let q = root * STRIDE_LEN
+        if p[q + PARENT] == 0.0 { break }
+        root = p[q + PARENT].to_u64() - 1
+    }
+    let q = root * STRIDE_LEN
+    let ground = (p[q + Y].to_u64() + 1) * w + p[q + X].to_u64()
+    let n = w * h
+    if ground < n && (g[ground] == byte(.Soil) || g[ground] == byte(.Compost)) {
+        if g[n + ground] == 0 { return }
+        g[n + ground] -= 1
+    }
+    // The next segment: up, with a slight curve to one side or the other.
+    let dx = roll(mut s, 5).to_i64() - 2
+    let nx = std.num.clamp<i64>(x.to_i64() + dx, 3, w.to_i64() - 4).to_u64()
+    let ny = y - j.step
+    let dest = g[ny * w + nx]
+    if dest != byte(.Air) && dest != byte(.Plant) && dest != byte(.Smoke) {
+        bloom_out(mut g, mut p, w, k)
+        return
+    }
+    if dest == byte(.Smoke) { return }
+    put(mut g, ny * w + nx, .Plant, 0)
+    let child = create(mut g, mut p, mut s, w, 2, nx, ny, k + 1, esp, energy - 1)
+    if child == 0 { return }
+    p[o + KIND] = 1.0
+    p[o + SIZE] = 1.0
+    if chance(mut s, j.leaf) { leaf(mut g, mut p, mut s, w, k, x, y, esp) }
+    if esp == 2 && p[o + PARENT] == 0.0 {
+        leaf(mut g, mut p, mut s, w, k, x, y, esp)
+        leaf(mut g, mut p, mut s, w, k, x, y, esp)
+    }
+    if energy > 3 && energy + 1 < j.chunks && chance(mut s, j.twig) {
+        let side: i64 = if chance(mut s, 500) { -13 } else { 13 }
+        let bx = std.num.clamp<i64>(x.to_i64() + side, 3, w.to_i64() - 4).to_u64()
+        let by = y - 3 - roll(mut s, 5).to_u64()
+        if g[by * w + bx] == byte(.Air) && !near_flower(p, bx.to_f32(), by.to_f32(), 20.0, k) {
+            let _ = create(mut g, mut p, mut s, w, 2, bx, by, k + 1, esp, energy / 2)
+        }
+    }
+}
+
+/// Is there another flower less than `dist` cells away?
+pub fn near_flower(p: [f32], x: f32, y: f32, dist: f32, less: u64) -> bool {
+    for k in 0..MAX_NODES {
+        let o = k * STRIDE_LEN
+        if k == less || p[o + KIND] != 3.0 { continue }
+        if distance(p[o + X], p[o + Y], x, y) < dist { return true }
+    }
+    false
+}
+
+/// The tip becomes a flower. The corolla takes cells too: it is fuel if fire arrives.
+fn bloom_out(mut g: [u8], mut p: [f32], w: u64, k: u64) {
+    let o = k * STRIDE_LEN
+    // A flower does not grow on top of a flower: only a leaf stays there.
+    if near_flower(p, p[o + X], p[o + Y], 17.0, k) {
+        p[o + KIND] = 4.0
+        p[o + SIZE] = 0.0
+        return
+    }
+    p[o + KIND] = 3.0
+    p[o + SIZE] = 0.0
+    let (x, y) = (p[o + X].to_u64(), p[o + Y].to_u64())
+    for dy in 0..5u64 {
+        for dx in 0..5u64 {
+            let i = (y + dy - 2) * w + x + dx - 2
+            if g[i] == byte(.Air) { put(mut g, i, .Plant, 0) }
+        }
+    }
+}
+
+fn leaf(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, parent: u64, x: u64, y: u64, esp: u64) {
+    let far: i64 = if esp == 1 { 9 } else if esp == 2 { 5 } else { 4 }
+    let side: i64 = if chance(mut s, 500) { -far } else { far }
+    let fx = std.num.clamp<i64>(x.to_i64() + side, 3, w.to_i64() - 4).to_u64()
+    let rise = if esp == 2 { 11 + roll(mut s, 5).to_u64() } else { 1 + roll(mut s, 4).to_u64() }
+    if y < rise + 3 || g[(y - rise) * w + fx] != byte(.Air) { return }
+    let _ = create(mut g, mut p, mut s, w, 4, fx, y - rise, parent + 1, esp, 0)
+}
+
+/// The flower opens slowly, lives for a while, drops seeds and the whole plant dries out.
+fn flower(mut g: [u8], mut p: [f32], mut s: [u32], w: u64, k: u64) {
+    let o = k * STRIDE_LEN
+    p[o + SIZE] = std.num.min<f32>(p[o + SIZE] + 0.0045, 1.0)
+    if p[o + AGE] < p[o + LIFE] { return }
+    let (x, y) = (p[o + X].to_u64(), p[o + Y].to_u64())
+    for _ in 0..2 {
+        let sx = std.num.clamp<i64>(x.to_i64() + roll(mut s, 61).to_i64() - 30, 2, w.to_i64() - 3).to_u64()
+        let i = (y - 2) * w + sx
+        if g[i] == byte(.Air) { put(mut g, i, .Seed, roll(mut s, 5).to_u8() / 4 * roll(mut s, 6).to_u8() + p[o + ESP].to_u8()) }
+    }
+    // Drying the root brings the whole plant down, one node at a time.
+    let root = k
+    for _ in 0..40 {
+        let q = root * STRIDE_LEN
+        if p[q + PARENT] == 0.0 { break }
+        root = p[q + PARENT].to_u64() - 1
+    }
+    p[root * STRIDE_LEN + DEATH] = 2.0
+    die(mut g, mut p, mut s, w, root)
+}
+
+/// Prepares for drawing: 12 numbers per piece, grass first and flowers on top.
+/// [kind, ax, ay, highA, bx, by, highB, species, size, phase, girth, burning]
+pub fn pieces(p: [f32], mut o: [f32]) -> u32 {
+    if p.len() < MAX_NODES * STRIDE_LEN { return 0 }
+    let n: u64 = 0
+    let order: [u64; 5] = [6, 5, 1, 4, 3]
+    for c in 0..5u64 {
+        let layer = order[c]
+        for k in 0..MAX_NODES {
+            let b = k * STRIDE_LEN
+            let kind = p[b + KIND].to_u64()
+            if kind == 0 || (n + 2) * 12 > o.len() { continue }
+            // If the parent died and another node took its slot, no stem is drawn to it.
+            let parent = if p[b + PARENT] != 0.0 { (p[b + PARENT].to_u64() - 1) * STRIDE_LEN } else { b }
+            let has_parent = p[b + PARENT] != 0.0 && p[parent + KIND] != 0.0 && p[parent + SERIES] == p[b + SERIES_PARENT]
+            let a = if has_parent { parent } else { b }
+            let stem = has_parent && (kind == 1 || kind == 2 || kind == 3)
+            let burn = if p[b + DEATH] == 1.0 { 1.0f32 } else if p[b + DEATH] == 3.0 { 2.0 } else { 0.0 }
+            if layer == 1 && stem {
+                let grew = if kind == 2 { std.num.min<f32>(p[b + AGE] / 12.0 + 0.2, 1.0) } else { 1.0 }
+                record(mut o, n, 1.0, p[a + X], p[a + Y], p[a + ALT], p[a + X] + (p[b + X] - p[a + X]) * grew, p[a + Y] + (p[b + Y] - p[a + Y]) * grew, p[a + ALT] + (p[b + ALT] - p[a + ALT]) * grew, p[b + ESP], 1.0, p[b + ROOT_X], 0.55 + std.num.min<f32>(p[b + ENERGY], 8.0) * 0.16, burn)
+                n += 1
+            }
+            if kind == layer && kind != 1 {
+                let fat = if kind == 5 { p[b + ENERGY] } else { 1.0 }
+                record(mut o, n, p[b + KIND], p[a + X], p[a + Y], p[a + ALT], p[b + X], p[b + Y], p[b + ALT], p[b + ESP], p[b + SIZE], p[b + ROOT_X], fat, burn)
+                n += 1
+            }
+            // A tip without a flower yet shows a small bud.
+            if layer == 3 && kind == 2 && p[b + ALT] > 4.0 {
+                record(mut o, n, 3.0, p[a + X], p[a + Y], p[a + ALT], p[b + X], p[b + Y], p[b + ALT], p[b + ESP], if burn > 0.0 { 0.4 } else { 0.0 }, p[b + ROOT_X], 1.0, burn)
+                n += 1
+            }
+        }
+    }
+    n.to_u32()
+}
+
+fn record(mut o: [f32], n: u64, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32, j: f32, k: f32, l: f32) {
+    let v: [f32; 12] = [a, b, c, d, e, f, g, h, i, j, k, l]
+    for q in 0..12u64 { o[n * 12 + q] = v[q] }
+}

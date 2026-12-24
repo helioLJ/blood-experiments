@@ -1,0 +1,315 @@
+/// The piano. Each key is a bundle of partials (sine waves that spin and decay), as in a
+/// real string: slightly sharp (stiffness), two nearly equal strings that
+/// beat against each other, fast then slow decay, hammer, damper and room.
+namespace piano
+
+pub const VOICES: u64 = 72
+const PARTIALS: u64 = 40
+const CAB: u64 = 24
+const VOICE: u64 = CAB + PARTIALS * 8
+const V0: u64 = 64
+
+// Fields of a voice.
+const ACTIVE: u64 = 0
+const HEIGHT: u64 = 1
+const PREY: u64 = 2      // the key is pressed
+const GAIN: u64 = 3
+const AGE: u64 = 4      // in seconds
+const NPARC: u64 = 5
+const ATTACK: u64 = 6     // 0..1, the hammer's rise
+const STEP_ATTACK: u64 = 7
+const NOISE: u64 = 8      // envelope of the hammer's thud
+const NOISE_LP: u64 = 9
+const NOISE_COEF: u64 = 10
+const PAN_E: u64 = 11
+const PAN_D: u64 = 12
+const LEVEL: u64 = 13
+const ALIVE: u64 = 14      // played by the person, not by the schedule
+const REPEATED: u64 = 15  // the same string was struck again
+const SEED: u64 = 16
+
+// State header.
+const SR: u64 = 0
+const POS_S: u64 = 1      // whole seconds
+const POS_F: u64 = 2      // fraction (so the position keeps its precision in long pieces)
+const CURSOR: u64 = 3
+const PEDAL: u64 = 4
+const PEDAL_ALIVE: u64 = 5
+const TEACH: u64 = 6     // 1: the schedule does not play the melody
+const LIMIT: u64 = 7     // in "teach me" mode, the clock stops here
+pub const GAIN_PIECE: u64 = 8
+
+const RESONATE: u64 = V0 + VOICES * VOICE   // 24 resonators: coef a, coef b, y1, y2, input gain
+const NRESSOA: u64 = 24
+const ROOM: u64 = RESONATE + NRESSOA * 5
+pub const STATE: u64 = ROOM + ROOM_SIZE
+
+pub const BLOCK: u64 = 32
+
+pub fn state_size() -> u32 { STATE.to_u32() }
+
+pub fn frequency(pitch: f32) -> f32 { 440.0 * std.f32.exp2((pitch - 69.0) / 12.0) }
+
+/// String stiffness: upper partials end up slightly sharp. Grows with pitch.
+pub fn inharmonicity(pitch: f32) -> f32 { 0.000075 * std.f32.exp((pitch - 21.0) * 0.054) }
+
+fn voice_in(v: u64) -> u64 { V0 + v * VOICE }
+
+pub fn prepare(mut s: [f32], sr: f32) {
+    if s.len() < STATE { return }
+    for i in 0..STATE { s[i] = 0.0 }
+    s[SR] = sr
+    s[LIMIT] = -1.0
+    s[GAIN_PIECE] = 2.5
+    let r = std.f32.exp(-1.0 / (1.1 * sr))
+    for k in 0..NRESSOA {
+        let w = std.f32.TAU * frequency((36 + k).to_f32()) / sr
+        s[RESONATE + k * 5] = 2.0 * r * std.f32.cos(w)
+        s[RESONATE + k * 5 + 1] = -r * r
+        // Gain of about 1 at resonance: normalizes by how much the resonator accumulates.
+        s[RESONATE + k * 5 + 4] = (1.0 - r) * 2.0 * std.f32.sin(w)
+    }
+    room_prepare(mut s, ROOM, sr)
+}
+
+/// Picks a free voice; if there is none, steals the weakest.
+fn slot(s: [f32]) -> u64 {
+    let best: u64 = 0
+    let smallest: f32 = 1000.0
+    for v in 0..VOICES {
+        let b = voice_in(v)
+        if s[b + ACTIVE] == 0.0 { return v }
+        let n = s[b + LEVEL] + (if s[b + PREY] > 0.0 { 1.0 } else { 0.0 })
+        if n < smallest { smallest = n; best = v }
+    }
+    best
+}
+
+/// The hammer strikes.
+fn attack(mut s: [f32], pitch: f32, force: f32, alive: f32) {
+    for v in 0..VOICES {
+        let b = voice_in(v)
+        if s[b + ACTIVE] > 0.0 && s[b + HEIGHT] == pitch {
+            s[b + REPEATED] = 1.0
+            s[b + PREY] = 0.0
+        }
+    }
+    let v = slot(s)
+    let b = voice_in(v)
+    let sr = s[SR]
+    let f0 = frequency(pitch)
+    let rig = inharmonicity(pitch)
+    let f = std.f32.clamp(force, 0.02, 1.0)
+
+    // A stronger hammer = harder felt = more brightness.
+    let cut = (380.0 + f * f * 4200.0) * (1.0 + std.f32.max(pitch - 60.0, 0.0) / 36.0)
+    // Time constants (amplitude falls to 1/e, or 8.7 dB). From the middle of the keyboard: the
+    // "immediate" sound falls about 8 dB per second and the "aftersound" less than a quarter of that.
+    let tau = 4.6 * std.f32.exp(-(pitch - 51.0) / 27.0)
+
+    let np = std.num.clamp<f32>(9000.0 / f0, 3.0, PARTIALS.to_f32()).to_u64()
+    let sum: f32 = 0.0
+    let used: u64 = 0
+    for k in 0..np {
+        let n = (k + 1).to_f32()
+        let f = n * f0 * std.f32.sqrt(1.0 + rig * n * n)
+        if f > sr * 0.42 { break }
+        // The hammer strikes at 1/8 of the string: partials with a node there almost vanish.
+        let node = std.f32.abs(std.f32.sin(std.f32.PI * n / 7.6)) + 0.12
+        let q = f / cut
+        // The soundboard radiates poorly below about 80 Hz: in the bass the fundamental is weak.
+        let board = f * f / (f * f + 80.0 * 80.0)
+        let amp = node * board / (std.f32.pow(n, 0.75) * (1.0 + q * q))
+        sum += amp * amp
+        let t1 = tau * 0.27 / (1.0 + 0.2 * (n - 1.0))
+        let t2 = tau / (1.0 + 0.09 * (n - 1.0))
+        let detune = 1.0 + (0.00045 + 0.0003 * luck(k + pitch.to_u64() * 41)) / std.f32.sqrt(n)
+        for string in 0..2u64 {
+            let w = std.f32.TAU * f * (if string == 0 { 1.0 } else { detune }) / sr
+            let loss = std.f32.exp(-1.0 / ((if string == 0 { t1 } else { t2 }) * sr))
+            let o = b + CAB + (used * 2 + string) * 4
+            s[o] = amp * (if string == 0 { 1.0 } else { 0.24 })
+            s[o + 1] = 0.0
+            s[o + 2] = loss * std.f32.cos(w)
+            s[o + 3] = loss * std.f32.sin(w)
+        }
+        used += 1
+    }
+    let record = std.f32.clamp(1.3 - (pitch - 21.0) / 130.0, 0.6, 1.3)
+    let side = std.f32.clamp((pitch - 62.0) / 44.0, -0.85, 0.85)
+    s[b + ACTIVE] = 1.0
+    s[b + HEIGHT] = pitch
+    s[b + PREY] = 1.0
+    s[b + GAIN] = 0.15 * std.f32.pow(f, 1.5) * record / std.f32.sqrt(sum + 0.0001)
+    s[b + AGE] = 0.0
+    s[b + NPARC] = used.to_f32()
+    s[b + ATTACK] = 0.0
+    // The felt touches the string for about 4 ms in the bass and under 1 ms in the treble; soft takes longer.
+    let contact = 0.0045 - 0.0037 * std.f32.clamp((pitch - 21.0) / 75.0, 0.0, 1.0)
+    s[b + STEP_ATTACK] = 1.0 / (contact * (1.6 - f) * sr)
+    s[b + NOISE] = 0.035 * f * f
+    s[b + NOISE_LP] = 0.0
+    s[b + NOISE_COEF] = std.f32.clamp(std.f32.TAU * (250.0 + f0 * 2.0) / sr, 0.01, 0.6)
+    s[b + PAN_E] = std.f32.sqrt(0.5 * (1.0 - side * 0.7))
+    s[b + PAN_D] = std.f32.sqrt(0.5 * (1.0 + side * 0.7))
+    s[b + LEVEL] = 1.0
+    s[b + ALIVE] = alive
+    s[b + REPEATED] = 0.0
+    s[b + SEED] = (pitch.to_u64() * 977 % 65521).to_f32()
+}
+
+fn wide(mut s: [f32], pitch: f32, alive: f32) {
+    for v in 0..VOICES {
+        let b = voice_in(v)
+        if s[b + ACTIVE] > 0.0 && s[b + HEIGHT] == pitch && s[b + ALIVE] == alive { s[b + PREY] = 0.0 }
+    }
+}
+
+pub fn key(mut s: [f32], pitch: u32, force: f32) {
+    if s.len() < STATE || pitch < 21 || pitch > 108 { return }
+    attack(mut s, pitch.to_f32(), force, 1.0)
+}
+
+pub fn loose(mut s: [f32], pitch: u32) {
+    if s.len() < STATE { return }
+    wide(mut s, pitch.to_f32(), 1.0)
+}
+
+pub fn pedal_alive(mut s: [f32], down: u32) {
+    if s.len() < STATE { return }
+    s[PEDAL_ALIVE] = if down > 0 { 1.0 } else { 0.0 }
+}
+
+pub fn position(s: [f32]) -> f32 {
+    if s.len() < STATE { return 0.0 }
+    s[POS_S] + s[POS_F]
+}
+
+/// How many voices still sound (for tests and for the meter).
+pub fn sounding(s: [f32]) -> u32 {
+    if s.len() < STATE { return 0 }
+    let n: u32 = 0
+    for v in 0..VOICES { if s[voice_in(v) + ACTIVE] > 0.0 { n += 1 } }
+    n
+}
+
+/// Adds a voice into (e, d). Returns nothing: the voice state advances `n` samples.
+fn voice_sum(mut s: [f32], b: u64, n: u64, mut e: [f32], mut d: [f32]) {
+    let sr = s[SR]
+    let short: [f32; 32] = [0.0; 32]  // strings that decay fast
+    let long: [f32; 32] = [0.0; 32]  // the "aftersound" that sings
+    let np = s[b + NPARC].to_u64()
+    for k in 0..np {
+        for string in 0..2u64 {
+            let o = b + CAB + (k * 2 + string) * 4
+            let re = s[o]
+            let im = s[o + 1]
+            let cr = s[o + 2]
+            let ci = s[o + 3]
+            if string == 0 {
+                for i in 0..n {
+                    let nr = re * cr - im * ci
+                    im = re * ci + im * cr
+                    re = nr
+                    short[i] += im
+                }
+            } else {
+                for i in 0..n {
+                    let nr = re * cr - im * ci
+                    im = re * ci + im * cr
+                    re = nr
+                    long[i] += im
+                }
+            }
+            s[o] = re
+            s[o + 1] = im
+        }
+    }
+
+    // Damper: only acts with the key released and no pedal. The highest keys have none.
+    let pitch = s[b + HEIGHT]
+    let pedal = s[PEDAL] + s[PEDAL_ALIVE] > 0.0
+    let damp: f32 = 1.0
+    if s[b + PREY] == 0.0 {
+        if s[b + REPEATED] > 0.0 {
+            damp = std.f32.exp(-1.0 / (0.014 * sr))
+        } else if !pedal && pitch < 90.0 {
+            let tau = if pitch < 48.0 { 0.13 } else { 0.06 }
+            damp = std.f32.exp(-1.0 / (tau * sr))
+        }
+    }
+
+    let g = s[b + GAIN]
+    let a = s[b + ATTACK]
+    let step = s[b + STEP_ATTACK]
+    let noise = s[b + NOISE]
+    let lp = s[b + NOISE_LP]
+    let coef = s[b + NOISE_COEF]
+    let seed_val = s[b + SEED].to_u64()
+    let loss_noise = std.f32.exp(-1.0 / (0.007 * sr))
+    let (pe, pd) = (s[b + PAN_E], s[b + PAN_D])
+    let peak_level: f32 = 0.0
+    for i in 0..n {
+        seed_val = (seed_val * 75 + 74) % 65537
+        lp += coef * (seed_val.to_f32() / 32768.0 - 1.0 - lp)
+        let rise = a * a * (3.0 - 2.0 * a)
+        let x = short[i] * g
+        let y = long[i] * g
+        let thud = lp * noise
+        e[i] += rise * (x + y * 0.7 + thud) * pe
+        d[i] += rise * (x * 0.82 + y * 1.18 + thud) * pd
+        peak_level = std.f32.max(peak_level, std.f32.abs(x + y))
+        a = std.f32.min(a + step, 1.0)
+        g *= damp
+        noise *= loss_noise
+    }
+    s[b + GAIN] = g
+    s[b + ATTACK] = a
+    s[b + NOISE] = if noise < 0.00001 { 0.0 } else { noise }
+    s[b + NOISE_LP] = lp
+    s[b + SEED] = seed_val.to_f32()
+    s[b + AGE] += n.to_f32() / sr
+    s[b + LEVEL] = peak_level
+    if peak_level < 0.00004 && s[b + AGE] > 0.05 { s[b + ACTIVE] = 0.0 }
+}
+
+/// Generates a chunk of sound (up to 32 samples) from what is sounding.
+fn chunk(mut s: [f32], n: u64, mut left: [f32], mut dir: [f32], at: u64) {
+    let e: [f32; 32] = [0.0; 32]
+    let d: [f32; 32] = [0.0; 32]
+    for v in 0..VOICES {
+        let b = voice_in(v)
+        if s[b + ACTIVE] > 0.0 { voice_sum(mut s, b, n, mut e, mut d) }
+    }
+    // With the pedal, the free bass strings resonate in sympathy.
+    let pedal = s[PEDAL] + s[PEDAL_ALIVE] > 0.0
+    let enter: f32 = if pedal { 0.35 } else { 0.0 }
+    let sympathy: [f32; 32] = [0.0; 32]
+    for k in 0..NRESSOA {
+        let o = RESONATE + k * 5
+        let gain = s[o + 4] * enter
+        let (ca, cb) = (s[o], s[o + 1])
+        let y1 = s[o + 2]
+        let y2 = s[o + 3]
+        // Without the pedal the dampers stop the strings quickly.
+        let to: f32 = if pedal { 1.0 } else { 0.985 }
+        for i in 0..n {
+            let y = (ca * y1 + cb * y2 + (e[i] + d[i]) * gain) * to
+            y2 = y1 * to
+            y1 = y
+            sympathy[i] += y
+        }
+        if std.f32.abs(y1) + std.f32.abs(y2) < 0.0000001 { y1 = 0.0; y2 = 0.0 }
+        s[o + 2] = y1
+        s[o + 3] = y2
+    }
+    for i in 0..n {
+        e[i] += sympathy[i] * 0.16
+        d[i] += sympathy[i] * 0.16
+    }
+    room(mut s, ROOM, n, s[GAIN_PIECE], mut e, mut d)
+    for i in 0..n {
+        left[at + i] = e[i]
+        dir[at + i] = d[i]
+    }
+}

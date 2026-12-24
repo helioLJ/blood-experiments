@@ -1,0 +1,163 @@
+/// Shader lab: the bridge between the page and Blood's official `shader` package.
+///
+/// The GPU computes the pixels. Blood does the careful work:
+/// it reads the WGSL, finds the controls in the annotated `struct Params`, assembles the full module
+/// (with the prelude and entry points), reports errors with their line number and packs
+/// the control values into the exact bytes the shader expects.
+///
+/// Nothing here keeps state. The page lends the buffers, and every function that returns text
+/// or bytes writes to `output` and answers how many bytes it is. If `output` is too small, nothing
+/// is written and the returned number is the size needed.
+namespace shaders
+
+/// Copies `data` to `output` if it fits. Always returns the size of `data`.
+fn deliver(data: [u8], mut output: [u8]) -> u32 {
+    if data.len <= output.len {
+        for i in 0..data.len { output[i] = data[i] }
+    }
+    data.len.to_u32()
+}
+
+fn text(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+/// Lines the full module has before the first line of your shader. The GPU compiler
+/// speaks in module lines; subtracting this turns the line back into the editor's.
+pub fn header_lines() -> u64 {
+    shader.line_count(shader.WGSL_HOST) + shader.line_count(shader.WGSL_PRELUDE)
+}
+
+/// Constructs that exist in WGSL but not in the subset Blood understands.
+fn gpu_only(source: str) -> bool {
+    for mark in ["mat2x", "mat3x", "mat4x", "array<", "array(", "ptr<"] {
+        if source.contains(mark) { return true }
+    }
+    // A struct besides `Params`.
+    source.split("\nstruct ").len() > 2
+}
+
+/// Loads a shader through Blood's strict path, which reports the error on the right line.
+/// Only those using something outside the subset (matrices, vector arrays...) pass as "GPU only":
+/// the controls still work and the body is judged by the GPU's compiler.
+pub fn open(id: str, source: str) -> shader.Shader fails { shader.Error } {
+    try { shader.load_source(id, source)? } catch {
+        e => {
+            if !gpu_only(source) { fail e }
+            shader.gpu_source(id, source)?
+        }
+    }
+}
+
+/// Reads the text "name=value", one per line, that the page builds from the controls.
+pub fn settings(lines: str) -> Vec<shader.Setting> {
+    let output: Vec<shader.Setting> = []
+    for l in lines.lines() {
+        let i = l.find("=") catch { NotFound => continue }
+        output.push(shader.Setting { name: l[0..i].trim().clone(), value: l[i + 1..l.len()].trim().clone() })
+    }
+    output
+}
+
+/// The bytes of the `params` uniform (binding 1): the shader's defaults, replaced by the
+/// page's settings. A name the shader no longer has (you deleted the field) is ignored.
+pub fn control_bytes(sh: shader.Shader, lines: str) -> Vec<u8> fails { shader.Error } {
+    let values = shader.default_values(sh.schema)
+    for a in settings(lines) {
+        if sh.schema.find(a.name) is .Some(i) {
+            values[i] = shader.bind_value(sh.schema.params[i], a.value, [])?
+        }
+    }
+    shader.pack_params(sh.schema, values)
+}
+
+/// Everything the page needs to know about a shader, as JSON.
+pub fn sheet(id: str, source: str) -> str {
+    let o = std.bytes.Bytes.new()
+    try {
+        let sh = open(id, source)?
+        let values = shader.default_values(sh.schema)
+        let texts: Vec<str> = []
+        for p in sh.schema.params { texts.push(p.default.clone()) }
+        let only_gpu = sh.runs is .GpuOnly
+        o.push_str("{\"ok\":true,\"gpuOnly\":${only_gpu},\"head\":${header_lines()},\"controls\":")
+        o.push_str(shader.controls_json(sh, values.clone(), texts))
+        // `runtime_config` brings the WGSL module ready for the GPU.
+        o.push_str(",\"module\":")
+        o.push_str(shader.runtime_config(sh, values, 0.0, true))
+        o.push_str("}")
+    } catch {
+        shader.Error { msg, line } => {
+            o.clear()
+            o.push_str("{\"ok\":false,\"line\":${line},\"msg\":")
+            std.json.push_str(mut o, msg)
+            o.push_str("}")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+// ------------------------------------------------------------------ exports
+
+/// The library's 12 shaders, one identifier per line.
+@export("shaders_list")
+pub fn shaders_list(mut output: [u8]) -> u32 {
+    let list = std.text.join(shader.library_ids(), "\n")
+    deliver(list, mut output)
+}
+
+/// The source code of a library shader. Returns 0 if the name does not exist.
+@export("shaders_source")
+pub fn shaders_source(id: [u8], mut output: [u8]) -> u32 {
+    let .Some(source) = shader.library_source(text(id)) else { return 0 }
+    deliver(source, mut output)
+}
+
+@export("shaders_load")
+pub fn shaders_load(id: [u8], source: [u8], mut output: [u8]) -> u32 {
+    deliver(sheet(text(id), text(source)), mut output)
+}
+
+/// Packs the controls. Returns 0 if any value, or the shader itself, is invalid.
+@export("shaders_pack")
+pub fn shaders_pack(id: [u8], source: [u8], lines: [u8], mut output: [u8]) -> u32 {
+    try {
+        let sh = open(text(id), text(source))?
+        deliver(control_bytes(sh, text(lines))?.view_of(), mut output)
+    } catch {
+        shader.Error { .. } => 0
+    }
+}
+
+/// The `frame` uniform (binding 0), 32 bytes: resolution, time, dpr, mouse and seed.
+@export("shaders_frame")
+pub fn shaders_frame(w: u32, h: u32, time: f32, dpr: f32, x: f32, y: f32, seed: f32, mut output: [u8]) -> u32 {
+    let frame = shader.frame_values(w.to_u64(), h.to_u64(), time, dpr, x, y, seed)
+    deliver(shader.pack_frame(frame).view_of(), mut output)
+}
+
+/// Plan B without WebGPU: Blood itself computes a still image on the CPU (RGBA).
+@export("shaders_cpu")
+pub fn shaders_cpu(source: [u8], w: u32, h: u32, time: f32, mut output: [u8]) -> u32 {
+    if w > 640 || h > 640 { return 0 }
+    try {
+        let sh = shader.load_source("preview", text(source))?
+        let pixels: Vec<u8> = []
+        sh.render_cpu(shader.default_values(sh.schema), w.to_u64(), h.to_u64(), time, mut pixels)?
+        deliver(pixels.view_of(), mut output)
+    } catch {
+        shader.Error { .. } => 0
+    }
+}
+
+/// Anchor: the compiler only keeps in the .wasm what the root can reach.
+@export("shaders_root")
+pub fn root(connect: u32) -> u32 {
+    if connect == 0x424c_4432 {
+        let a: [u8; 1] = [0]
+        let s: [u8; 64] = [0; 64]
+        let n = shaders_list(mut s) + shaders_source(a, mut s) + shaders_load(a, a, mut s)
+        return n + shaders_pack(a, a, a, mut s) + shaders_frame(1, 1, 0.0, 1.0, 0.0, 0.0, 0.0, mut s) + shaders_cpu(a, 1, 1, 0.0, mut s)
+    }
+    0
+}

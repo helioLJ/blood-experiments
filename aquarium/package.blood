@@ -1,0 +1,8 @@
+/// `aquarium`: a 3D reef. Blood simulates the fish; the GPU draws. No access to the outside world.
+Package {
+    name: "aquarium"
+    toolchain: "0.0.20"
+    entry: "aquarium.root"
+    caps: []
+    ffi: Ffi { symbols: ["aquarium_*"] }
+}

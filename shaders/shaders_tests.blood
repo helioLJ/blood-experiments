@@ -1,0 +1,141 @@
+namespace shaders
+
+/// The shaders written for this lab, in gallery order.
+const MINE: [str; 7] = ["drop", "clouds", "hole", "ocean", "fractal", "kaleidoscope", "chrome"]
+
+fn le(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("wgsl/$name.wgsl")?
+}
+
+fn u32_in(b: Vec<u8>, i: u64) -> u32 {
+    b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+}
+
+fn f32_in(b: Vec<u8>, i: u64) -> f32 { std.f32.from_bits(u32_in(b, i)) }
+
+test "all of our own shaders compile on the strict path" {
+    provide { std.sys.Host } {
+        for name in MINE {
+            let sh = shader.load_source(name, le(name)?)?
+            assert sh.runs is .Anywhere
+            assert sh.schema.params.len() > 0
+        }
+    }
+}
+
+test "the library's 12 compile" {
+    assert shader.library_ids().len() == 12
+    for id in shader.library_ids() {
+        let sh = shader.load(id)?
+        assert sh.schema.params.len() > 0
+    }
+}
+
+test "default values become bytes of the uniform's size" {
+    provide { std.sys.Host } {
+        let sources: Vec<str> = []
+        for name in MINE { sources.push(le(name)?) }
+        for id in shader.library_ids() { sources.push(shader.library_source(id) ?? "") }
+        for source in sources {
+            let sh = open("x", source)?
+            // Without any setting, every default written in the annotation must be valid.
+            let bytes = control_bytes(sh, "")?
+            assert bytes.len() == sh.schema.size
+            assert bytes.len() % 16 == 0
+        }
+    }
+}
+
+test "a misused matrix still points at the line" {
+    let source = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(uv, 0.0, 1.0);\n}\n// nothing\nfn x() { let a = ; }\n"
+    let line: u64 = try { let _ = open("bad", source)?; 0 } catch { shader.Error { line, .. } => line }
+    assert line == 5
+}
+
+const SAMPLE: str = """
+struct Params {
+  // @range(0, 10) default(2.5)
+  a: f32,
+  // @color default(#ff8000)
+  c: vec3f,
+  // @range(0, 1) default(0.75)
+  d: f32,
+  // @xy default(0.25, 0.5)
+  e: vec2f,
+  // @enum(one, two, three) default(three)
+  f: u32,
+  // @bool default(true)
+  g: u32,
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+  return vec4f(params.c * params.a, params.d);
+}
+"""
+
+test "each field lands on the offset WGSL requires" {
+    let sh = shader.load_source("sample", SAMPLE)?
+    let b = control_bytes(sh, "")?
+    assert b.len() == 48
+    assert f32_in(b, 0) == 2.5
+    // vec3f can only start at a multiple of 16.
+    assert f32_in(b, 16) == 1.0
+    assert f32_in(b, 24) == 0.0
+    // the next f32 takes the vec3's leftover.
+    assert f32_in(b, 28) == 0.75
+    assert f32_in(b, 32) == 0.25
+    assert f32_in(b, 36) == 0.5
+    assert u32_in(b, 40) == 2
+    assert u32_in(b, 44) == 1
+}
+
+test "settings from the page replace the defaults" {
+    let sh = shader.load_source("sample", SAMPLE)?
+    let b = control_bytes(sh, "a=7\nc=#000000\nf=two\ng=false\ne=1, 0")?
+    assert f32_in(b, 0) == 7.0
+    assert f32_in(b, 16) == 0.0
+    assert f32_in(b, 32) == 1.0
+    assert u32_in(b, 40) == 1
+    assert u32_in(b, 44) == 0
+}
+
+test "the error points at the editor's line" {
+    let source = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let a = uv.x;\n  let b = a +* ;\n  return vec4f(b);\n}\n"
+    let line: u64 = try { let _ = open("bad", source)?; 0 } catch { shader.Error { line, .. } => line }
+    assert line == 3
+    assert sheet("bad", source).starts_with("{\"ok\":false,\"line\":3,")
+}
+
+test "an unknown name also points at the line" {
+    let source = "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(nothing);\n}\n"
+    let line: u64 = try { let _ = shader.load_source("bad", source)?; 0 } catch { shader.Error { line, .. } => line }
+    assert line == 2
+}
+
+test "whoever uses a matrix runs only on the gpu and keeps the controls" {
+    let source = "struct Params {\n  // @range(0, 1) default(0.5)\n  k: f32,\n}\nfn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let m = mat2x2f(1.0, 0.0, 0.0, 1.0);\n  return vec4f(m * uv, params.k, 1.0);\n}\n"
+    let sh = open("matrix", source)?
+    assert sh.runs is .GpuOnly
+    assert sh.schema.params.len() == 1
+}
+
+test "the header discounts the right number of lines" {
+    let sh = shader.load_source("sample", SAMPLE)?
+    let lines = sh.wgsl.lines()
+    // The first line of your source appears right after the header.
+    let k = header_lines()
+    assert lines[k].contains("struct Params")
+}
+
+test "the frame has 32 bytes in the right order" {
+    let s: [u8; 32] = [0; 32]
+    assert shaders_frame(800, 600, 1.5, 2.0, 0.25, 0.75, 7.0, mut s) == 32
+    let b: Vec<u8> = []
+    for x in s { b.push(x) }
+    assert f32_in(b, 0) == 800.0
+    assert f32_in(b, 4) == 600.0
+    assert f32_in(b, 8) == 1.5
+    assert f32_in(b, 12) == 2.0
+    assert f32_in(b, 16) == 0.25
+    assert f32_in(b, 20) == 0.75
+    assert f32_in(b, 24) == 7.0
+}

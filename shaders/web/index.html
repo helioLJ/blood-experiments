@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en-US">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shaders on the GPU · Blood</title>
+<style>
+:root { --ink: #efe9e8; --weak: #a29a9a; --erased: #6f696a; --blood: #e0213f; --glass: rgba(13,11,12,.72); --line: rgba(255,255,255,.09);
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+[hidden] { display: none !important; }
+html, body { height: 100%; overflow: hidden; background: #0c0b0c; color: var(--ink); font: 12px/1.45 var(--mono); }
+#screen { position: fixed; inset: 0; width: 100vw; height: 100vh; touch-action: none; display: block; }
+.glass { background: var(--glass); border: 1px solid var(--line); backdrop-filter: blur(18px) saturate(1.2); -webkit-backdrop-filter: blur(18px) saturate(1.2); border-radius: 6px; }
+button, input, textarea { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: pointer; }
+:focus-visible { outline: 1px solid var(--blood); outline-offset: 2px; }
+
+#mark { position: fixed; left: 24px; top: 18px; max-width: min(38vw, 520px); pointer-events: none; text-shadow: 0 1px 12px rgba(0,0,0,.85), 0 0 2px rgba(0,0,0,.6); transition: opacity .35s; }
+/* Reading band behind the title: edge to edge, with no visible outline. */
+#mark::before { content: ""; position: fixed; z-index: -1; left: 0; right: 0; top: 0; height: 210px; background: linear-gradient(rgba(6,5,7,.56), rgba(6,5,7,.36) 35%, rgba(6,5,7,.14) 68%, transparent); }
+#mark .logo { display: flex; align-items: center; gap: 7px; color: var(--blood); font: 800 17px/1 "Avenir Next Condensed", "Arial Narrow", sans-serif; letter-spacing: .06em; text-transform: uppercase; }
+#mark .logo svg { width: 12px; height: 16px; fill: currentColor; }
+#mark h1 { font: 800 clamp(28px, 3.3vw, 46px)/1 "Avenir Next Condensed", "Arial Narrow", sans-serif; text-transform: uppercase; letter-spacing: .012em; margin: 12px 0 8px; }
+#mark p { color: #fff; font-size: 12px; max-width: 44ch; }
+
+#bar { position: fixed; right: 16px; top: 16px; display: flex; align-items: center; gap: 2px; padding: 4px; }
+#bar button { padding: 7px 10px; border-radius: 4px; white-space: nowrap; }
+#bar button:hover { background: rgba(255,255,255,.07); }
+#bar button[aria-pressed="true"] { background: var(--blood); color: #fff; }
+#bar label { display: flex; align-items: center; gap: 8px; padding: 0 10px; color: var(--weak); }
+#bar label input { width: 74px; }
+#bar output { width: 34px; color: var(--ink); }
+
+input[type=range] { -webkit-appearance: none; appearance: none; background: transparent; height: 18px; cursor: pointer; }
+input[type=range]::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: linear-gradient(90deg, var(--blood) var(--p, 50%), rgba(255,255,255,.14) var(--p, 50%)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 11px; height: 11px; margin-top: -4px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 3px rgba(224,33,63,.35); }
+
+#panel { position: fixed; right: 16px; top: 70px; width: 258px; max-height: calc(100vh - 70px - 156px); overflow-y: auto; padding: 12px 14px 14px; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.18) transparent; }
+#panel h2 { font-size: 10px; font-weight: 400; letter-spacing: .16em; text-transform: uppercase; color: var(--blood); margin: 12px 0 4px; }
+#panel h2:first-child { margin-top: 0; }
+.ctl { margin: 7px 0; }
+.ctl .top { display: flex; justify-content: space-between; gap: 8px; color: #d8d1d1; }
+.ctl .top span:last-child { color: var(--erased); }
+.ctl input[type=range] { width: 100%; display: block; }
+.line { display: flex; justify-content: space-between; align-items: center; }
+input[type=color] { -webkit-appearance: none; width: 42px; height: 20px; border: 1px solid var(--line); border-radius: 4px; background: none; cursor: pointer; }
+input[type=color]::-webkit-color-swatch-wrapper { padding: 2px; }
+input[type=color]::-webkit-color-swatch { border: 0; border-radius: 2px; }
+.key { width: 32px; height: 18px; border-radius: 9px; background: rgba(255,255,255,.14); position: relative; transition: background .2s; }
+.key::after { content: ""; position: absolute; left: 3px; top: 3px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: transform .2s; }
+.key[aria-checked="true"] { background: var(--blood); }
+.key[aria-checked="true"]::after { transform: translateX(14px); }
+.options { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.options button { padding: 2px 8px; border: 1px solid var(--line); border-radius: 3px; color: var(--weak); }
+.options button[aria-checked="true"] { border-color: var(--blood); color: #fff; background: rgba(224,33,63,.22); }
+.xy { position: relative; height: 92px; margin-top: 4px; border: 1px solid var(--line); border-radius: 4px; cursor: crosshair; touch-action: none;
+  background: linear-gradient(var(--line), var(--line)) center/100% 1px no-repeat, linear-gradient(var(--line), var(--line)) center/1px 100% no-repeat; }
+.xy i { position: absolute; width: 11px; height: 11px; margin: -6px 0 0 -6px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 4px rgba(224,33,63,.4); }
+#pattern { margin-top: 12px; color: var(--weak); text-decoration: underline; text-underline-offset: 3px; }
+
+#editor { position: fixed; left: 16px; top: 70px; bottom: 156px; width: min(600px, calc(100vw - 320px)); display: flex; flex-direction: column; background: rgba(10,9,10,.93); backdrop-filter: none; -webkit-backdrop-filter: none; }
+#editor header { display: flex; justify-content: space-between; align-items: center; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+#editor header b { font-weight: 400; color: var(--ink); }
+#editor header button { color: var(--weak); padding: 0 6px; }
+#editor header button:hover { color: #fff; }
+#code { position: relative; flex: 1; min-height: 0; }
+#enhancement, #source { position: absolute; inset: 0; margin: 0; padding: 8px 12px 24px 52px; font: 12px/18px var(--mono); white-space: pre; tab-size: 2; letter-spacing: 0; font-variant-ligatures: none; }
+#enhancement { overflow: hidden; pointer-events: none; color: #cfc8c8; }
+#source { background: transparent; color: transparent; caret-color: #fff; border: 0; resize: none; overflow: auto; outline: none; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.18) transparent; }
+#source::selection { background: rgba(224,33,63,.35); }
+#enhancement .l { position: relative; height: 18px; min-width: max-content; }
+#enhancement .l::before { content: attr(data-n); position: absolute; left: -46px; width: 34px; text-align: right; color: #575152; }
+#enhancement .l.bad { background: rgba(224,33,63,.26); box-shadow: -52px 0 0 rgba(224,33,63,.26); }
+#enhancement .l.bad::before { color: #fff; background: var(--blood); }
+.c { color: #6d6768; } .a { color: #b98a5a; } .k { color: #ff4d68; } .t { color: #e8a0ab; } .n { color: #f0b36d; } .f { color: #fff; }
+#state { padding: 8px 12px; border-top: 1px solid var(--line); color: var(--weak); max-height: 92px; overflow: auto; }
+#state.bad { background: var(--blood); color: #fff; }
+
+#gallery { position: fixed; left: 0; right: 0; bottom: 0; padding: 30px 0 12px; background: linear-gradient(transparent, rgba(8,7,8,.72) 18px, rgba(8,7,8,.86) 45%, rgba(8,7,8,.95)); }
+#tip { position: absolute; left: 24px; right: 24px; top: 11px; display: flex; justify-content: space-between; gap: 16px; color: #cfc7c7; text-shadow: 0 1px 8px #000; white-space: nowrap; }
+#measured { color: #cfc7c7; }
+#ribbon { display: flex; gap: 10px; overflow-x: auto; padding: 6px 24px 2px; scrollbar-width: none; scroll-behavior: smooth; }
+#ribbon::-webkit-scrollbar { display: none; }
+.mini { flex: none; width: 132px; text-align: left; }
+.mini .frame { display: block; width: 132px; height: 78px; border-radius: 4px; background: #171415; outline: 1px solid var(--line); transition: transform .2s, outline-color .2s; overflow: hidden; }
+.mini canvas { width: 100%; height: 100%; display: block; }
+.mini:hover .frame { transform: translateY(-3px); outline-color: rgba(255,255,255,.4); }
+.mini[aria-selected="true"] .frame { outline: 2px solid var(--blood); transform: translateY(-3px); }
+.mini span.name { display: block; margin-top: 7px; font-size: 10.5px; color: var(--weak); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mini[aria-selected="true"] span.name { color: #fff; }
+.border { flex: none; align-self: stretch; width: 1px; background: var(--blood); opacity: .6; margin: 0 6px; }
+
+body.clean #mark, body.clean #bar, body.clean #panel, body.clean #editor, body.clean #gallery { opacity: 0; visibility: hidden; }
+#mark, #bar, #panel, #editor, #gallery { transition: opacity .3s, visibility .3s; }
+body.editing #mark { opacity: 0; }
+#back { position: fixed; right: 16px; top: 16px; padding: 8px 12px; opacity: 0; pointer-events: none; transition: opacity .6s; }
+body.clean #back.ve { opacity: 1; pointer-events: auto; }
+#notice { position: fixed; inset: 0; display: grid; place-content: center; text-align: center; padding: 24px; gap: 12px; }
+#notice .box { padding: 24px 30px; max-width: 520px; }
+#notice h2 { color: var(--blood); margin-bottom: 8px; font-size: 14px; }
+
+@media (max-width: 1150px) {
+  #bar label span { display: none; }
+  #bar button { padding: 7px 8px; }
+  #mark { max-width: 300px; }
+}
+@media (max-width: 760px) {
+  #mark p, #tip { display: none; }
+  #bar { left: 8px; right: 8px; top: 8px; overflow-x: auto; }
+  #mark { top: 64px; left: 14px; }
+  #panel { top: auto; bottom: 140px; right: 8px; max-height: 34vh; width: 220px; }
+  #editor { left: 8px; width: calc(100vw - 16px); top: 56px; }
+}
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+
+<div id="mark">
+  <div class="logo"><svg viewBox="0 0 12 16"><path d="M6 0C6 0 0 6.5 0 10a6 6 0 0 0 12 0C12 6.500 6 0 6 0z"/></svg>Blood shaders</div>
+  <h1 id="name"></h1>
+  <p id="over"></p>
+</div>
+
+<nav id="bar" class="glass">
+  <button id="pause" title="Space bar">Pause</button>
+  <label title="Speed of time"><span>Speed</span><input id="vel" type="range" min="0" max="3" step="0.05" value="1"><output id="velOut">1.0x</output></label>
+  <button id="codeBtn" aria-pressed="false">Edit code</button>
+  <button id="png">Save 4K PNG</button>
+  <button id="full" title="F key">Fullscreen</button>
+  <button id="hide" title="H key">Hide</button>
+</nav>
+
+<aside id="panel" class="glass" aria-label="Shader controls"></aside>
+
+<section id="editor" class="glass" hidden>
+  <header><b id="file">shader.wgsl</b><span><button id="restore">Restore original</button><button id="close">Close</button></span></header>
+  <div id="code">
+    <pre id="enhancement" aria-hidden="true"></pre>
+    <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="WGSL code"></textarea>
+  </div>
+  <div id="state" role="status"></div>
+</section>
+
+<footer id="gallery">
+  <div id="tip"><span>Move the mouse over the image. Pick another one below, or use the arrow keys.</span><span id="measured"></span></div>
+  <div id="ribbon" role="listbox" aria-label="Shaders"></div>
+</footer>
+
+<button id="back" class="glass">Show controls</button>
+<div id="notice" hidden><div class="box glass"></div></div>
+<!--SCRIPT-->
+</body>
+</html>
